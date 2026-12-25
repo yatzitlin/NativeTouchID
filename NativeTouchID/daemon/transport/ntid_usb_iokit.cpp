@@ -97,6 +97,19 @@ bool NTIDUSBDevice::open(uint16_t vendorID,
                          uint8_t bulkInAddr,
                          std::string *errorOut,
                          uint8_t bulkInAltAddr) {
+    return openWithEndpoints(
+        vendorID, productID, interfaceNumber, bulkOutAddr, bulkInAddr, bulkInAltAddr, 0, false, errorOut);
+}
+
+bool NTIDUSBDevice::openWithEndpoints(uint16_t vendorID,
+                                      uint16_t productID,
+                                      uint8_t interfaceNumber,
+                                      uint8_t bulkOutAddr,
+                                      uint8_t bulkInAddr,
+                                      uint8_t bulkInAltAddr,
+                                      uint8_t intInAddr,
+                                      bool resetBeforeOpen,
+                                      std::string *errorOut) {
     close();
 
     CFRef<CFMutableDictionaryRef> matching(IOServiceMatching(kIOUSBDeviceClassName));
@@ -138,7 +151,12 @@ bool NTIDUSBDevice::open(uint16_t vendorID,
         return false;
     }
 
-    if (!bindInterfacePipes(interfaceNumber, bulkOutAddr, bulkInAddr, bulkInAltAddr, 1, errorOut)) {
+    if (resetBeforeOpen) {
+        (void)(*dev_)->ResetDevice(dev_);
+        usleep(500000U);
+    }
+
+    if (!bindInterfacePipes(interfaceNumber, bulkOutAddr, bulkInAddr, bulkInAltAddr, intInAddr, 1, errorOut)) {
         // macOS does not spawn IOUSBHostInterface nodes for vendor-specific devices until
         // SetConfiguration is called, even when device already reports config 1.
         UInt8 numConfigs = 0;
@@ -150,7 +168,8 @@ bool NTIDUSBDevice::open(uint16_t vendorID,
                     configured = true;
             }
         }
-        if (!configured || !bindInterfacePipes(interfaceNumber, bulkOutAddr, bulkInAddr, bulkInAltAddr, 10, errorOut)) {
+        if (!configured ||
+            !bindInterfacePipes(interfaceNumber, bulkOutAddr, bulkInAddr, bulkInAltAddr, intInAddr, 10, errorOut)) {
             close();
             return false;
         }
@@ -165,6 +184,7 @@ bool NTIDUSBDevice::bindInterfacePipes(uint8_t interfaceNumber,
                                        uint8_t bulkOutAddr,
                                        uint8_t bulkInAddr,
                                        uint8_t bulkInAltAddr,
+                                       uint8_t intInAddr,
                                        int maxAttempts,
                                        std::string *errorOut) {
     IOUSBFindInterfaceRequest req {};
@@ -230,9 +250,11 @@ bool NTIDUSBDevice::bindInterfacePipes(uint8_t interfaceNumber,
     outPipeRef_ = 0;
     inPipeRef_ = 0;
     inAltPipeRef_ = 0;
+    intInPipeRef_ = 0;
     const uint8_t wantOutNum = bulkOutAddr & 0x0FU;
     const uint8_t wantInNum = bulkInAddr & 0x0FU;
     const uint8_t wantAltInNum = bulkInAltAddr & 0x0FU;
+    const uint8_t wantIntInNum = intInAddr & 0x0FU;
 
     for (UInt8 pipeRef = 1; pipeRef <= numEndpoints; pipeRef++) {
         UInt8 direction = 0;
@@ -242,9 +264,12 @@ bool NTIDUSBDevice::bindInterfacePipes(uint8_t interfaceNumber,
         UInt8 interval = 0;
         kr = (*iface_)->GetPipeProperties(
             iface_, pipeRef, &direction, &number, &transferType, &maxPacketSize, &interval);
-        if (kr != kIOReturnSuccess || transferType != kUSBBulk)
+        if (kr != kIOReturnSuccess)
             continue;
-        if (direction == kUSBOut && number == wantOutNum) {
+        if (transferType == kUSBInterrupt && intInAddr != 0 && direction == kUSBIn && number == wantIntInNum) {
+            intInPipeRef_ = pipeRef;
+            maxPacketIntIn_ = maxPacketSize > 0 ? maxPacketSize : 64;
+        } else if (direction == kUSBOut && number == wantOutNum) {
             outPipeRef_ = pipeRef;
             maxPacketOut_ = maxPacketSize > 0 ? maxPacketSize : 64;
         } else if (direction == kUSBIn && number == wantInNum) {
@@ -261,11 +286,34 @@ bool NTIDUSBDevice::bindInterfacePipes(uint8_t interfaceNumber,
             *errorOut = "Required bulk IN/OUT endpoints not found on USB interface";
         return false;
     }
+    if (intInAddr != 0 && intInPipeRef_ == 0) {
+        if (errorOut)
+            *errorOut = "Requested interrupt IN endpoint not found on USB interface";
+        return false;
+    }
 
     return true;
 }
 
+bool NTIDUSBDevice::resetDevice(std::string *errorOut) {
+    if (!dev_) {
+        if (errorOut)
+            *errorOut = "USB device is not open";
+        return false;
+    }
+    IOReturn kr = (*dev_)->ResetDevice(dev_);
+    if (kr != kIOReturnSuccess) {
+        setError(errorOut, "ResetDevice failed (0x%x)", kr);
+        return false;
+    }
+    return true;
+}
+
 void NTIDUSBDevice::close() {
+    if (asyncSource_) {
+        CFRelease(asyncSource_);
+        asyncSource_ = nullptr;
+    }
     if (iface_) {
         abortTransfers();
         (*iface_)->USBInterfaceClose(iface_);
@@ -280,6 +328,7 @@ void NTIDUSBDevice::close() {
     outPipeRef_ = 0;
     inPipeRef_ = 0;
     inAltPipeRef_ = 0;
+    intInPipeRef_ = 0;
     vendorID_ = 0;
     productID_ = 0;
     locationID_ = 0;
@@ -346,6 +395,86 @@ bool NTIDUSBDevice::bulkReadAlt(
     return readFromPipe(inAltPipeRef_, buffer, capacity, bytesRead, timeoutMs, timedOut, errorOut);
 }
 
+namespace {
+struct AsyncReadContext {
+    bool completed {false};
+    IOReturn result {kIOReturnError};
+    size_t bytesRead {0};
+};
+
+void asyncReadCallback(void *refcon, IOReturn result, void *arg0) {
+    auto *ctx = static_cast<AsyncReadContext *>(refcon);
+    if (!ctx)
+        return;
+    ctx->result = result;
+    ctx->bytesRead = static_cast<size_t>(reinterpret_cast<uintptr_t>(arg0));
+    ctx->completed = true;
+    CFRunLoopStop(CFRunLoopGetCurrent());
+}
+} // namespace
+
+bool NTIDUSBDevice::interruptRead(
+    uint8_t *buffer, size_t capacity, size_t &bytesRead, uint32_t timeoutMs, bool *timedOut, std::string *errorOut) {
+    bytesRead = 0;
+    if (timedOut)
+        *timedOut = false;
+    if (!iface_ || intInPipeRef_ == 0) {
+        if (errorOut)
+            *errorOut = "USB interrupt pipe is not open";
+        return false;
+    }
+    if (!buffer || capacity == 0)
+        return false;
+
+    if (!asyncSource_) {
+        IOReturn srcKr = (*iface_)->CreateInterfaceAsyncEventSource(iface_, &asyncSource_);
+        if (srcKr != kIOReturnSuccess || !asyncSource_) {
+            setError(errorOut, "CreateInterfaceAsyncEventSource failed (0x%x)", srcKr);
+            return false;
+        }
+    }
+
+    CFRunLoopRef rl = CFRunLoopGetCurrent();
+    CFRunLoopAddSource(rl, asyncSource_, kCFRunLoopDefaultMode);
+
+    AsyncReadContext ctx {};
+    IOReturn kr = (*iface_)->ReadPipeAsync(
+        iface_, intInPipeRef_, buffer, static_cast<UInt32>(capacity), asyncReadCallback, &ctx);
+    if (kr != kIOReturnSuccess) {
+        CFRunLoopRemoveSource(rl, asyncSource_, kCFRunLoopDefaultMode);
+        setError(errorOut, "ReadPipeAsync failed (0x%x)", kr);
+        return false;
+    }
+
+    const CFTimeInterval timeoutSec = static_cast<CFTimeInterval>(timeoutMs) / 1000.0;
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, timeoutSec > 0.0 ? timeoutSec : 0.001, false);
+
+    if (!ctx.completed) {
+        (void)(*iface_)->AbortPipe(iface_, intInPipeRef_);
+        // Drain the aborted callback so ctx is never touched after returning.
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+        CFRunLoopRemoveSource(rl, asyncSource_, kCFRunLoopDefaultMode);
+        if (timedOut)
+            *timedOut = true;
+        return false;
+    }
+
+    CFRunLoopRemoveSource(rl, asyncSource_, kCFRunLoopDefaultMode);
+
+    if (ctx.result == kIOReturnAborted) {
+        if (timedOut)
+            *timedOut = true;
+        return false;
+    }
+    if (ctx.result != kIOReturnSuccess) {
+        setError(errorOut, "ReadPipeAsync completion failed (0x%x)", ctx.result);
+        return false;
+    }
+
+    bytesRead = ctx.bytesRead;
+    return true;
+}
+
 void NTIDUSBDevice::abortTransfers() {
     if (!iface_)
         return;
@@ -353,6 +482,8 @@ void NTIDUSBDevice::abortTransfers() {
         (void)(*iface_)->AbortPipe(iface_, inPipeRef_);
     if (inAltPipeRef_ != 0)
         (void)(*iface_)->AbortPipe(iface_, inAltPipeRef_);
+    if (intInPipeRef_ != 0)
+        (void)(*iface_)->AbortPipe(iface_, intInPipeRef_);
     if (outPipeRef_ != 0)
         (void)(*iface_)->AbortPipe(iface_, outPipeRef_);
 }
@@ -367,8 +498,9 @@ bool NTIDUSBDevice::clearStalls() {
         return false;
     IOReturn r1 = inPipeRef_ ? (*iface_)->ClearPipeStallBothEnds(iface_, inPipeRef_) : kIOReturnSuccess;
     IOReturn r2 = inAltPipeRef_ ? (*iface_)->ClearPipeStallBothEnds(iface_, inAltPipeRef_) : kIOReturnSuccess;
-    IOReturn r3 = outPipeRef_ ? (*iface_)->ClearPipeStallBothEnds(iface_, outPipeRef_) : kIOReturnSuccess;
-    return r1 == kIOReturnSuccess && r2 == kIOReturnSuccess && r3 == kIOReturnSuccess;
+    IOReturn r3 = intInPipeRef_ ? (*iface_)->ClearPipeStallBothEnds(iface_, intInPipeRef_) : kIOReturnSuccess;
+    IOReturn r4 = outPipeRef_ ? (*iface_)->ClearPipeStallBothEnds(iface_, outPipeRef_) : kIOReturnSuccess;
+    return r1 == kIOReturnSuccess && r2 == kIOReturnSuccess && r3 == kIOReturnSuccess && r4 == kIOReturnSuccess;
 }
 
 void NTIDUSBDevice::drainInEndpoint(uint32_t timeoutMs, uint32_t maxReads) {
