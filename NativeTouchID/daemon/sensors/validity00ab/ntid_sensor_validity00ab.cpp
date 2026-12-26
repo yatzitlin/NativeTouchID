@@ -173,10 +173,10 @@ bool NTIDValidity00abSensor::loadDmiConfig(const NTIDSensorInitOptions &options,
     }
 
     if (allowWinHelloMatchOut) {
-        if (allowWinOpt == "0" || allowWinOpt == "false" || allowWinOpt == "no" || allowWinOpt == "off")
-            *allowWinHelloMatchOut = false;
-        else
+        if (allowWinOpt == "1" || allowWinOpt == "true" || allowWinOpt == "yes" || allowWinOpt == "on")
             *allowWinHelloMatchOut = true;
+        else
+            *allowWinHelloMatchOut = false;
     }
 
     return !productOut.empty() && !serialOut.empty();
@@ -701,12 +701,15 @@ void NTIDValidity00abSensor::checkGallerySyncLocked(const std::vector<NTIDIdenti
         return;
 
     if (!found) {
+        storageDbId_ = 0;
         staleDbCount_.store(static_cast<uint32_t>(gallery.size()));
         log("validity00ab: WARNING on-chip StgWindsor missing while macOS has " +
             std::to_string(gallery.size()) +
             " enrolled finger(s) — sensor DB may have been reset; re-enroll in System Settings or run 'sudo ntidctl clear'");
         return;
     }
+
+    storageDbId_ = stg.dbid;
 
     std::set<std::pair<uint16_t, uint16_t>> liveSlots;
     for (uint16_t userDbId : stg.userDbids) {
@@ -747,14 +750,35 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
 
     checkGallerySyncLocked(gallery);
 
-    // Determine whether all enrolled macOS identities in this gallery belong to a single UID.
+    // Determine whether all enrolled macOS identities in this gallery belong to a single UID
+    // and a single on-chip userDbId so we can scope 0x5E matching strictly to that user.
     bool singleMacUid = !gallery.empty();
     const uint32_t galleryUid = gallery.empty() ? 0U : gallery.front().uid;
-    for (size_t i = 1; i < gallery.size(); i++) {
-        if (gallery[i].uid != galleryUid) {
+    uint16_t scopedUserDbId = 0;
+    bool singleChipUser = !gallery.empty();
+    for (size_t i = 0; i < gallery.size(); i++) {
+        if (gallery[i].uid != galleryUid)
             singleMacUid = false;
-            break;
+        TemplateMeta meta {};
+        if (!decodeTemplateBlob(gallery[i].data, meta) || meta.userDbId == 0) {
+            singleChipUser = false;
+        } else if (scopedUserDbId == 0) {
+            scopedUserDbId = meta.userDbId;
+        } else if (meta.userDbId != scopedUserDbId) {
+            singleChipUser = false;
         }
+    }
+
+    const uint16_t matchStorageId = storageDbId_;
+    const uint16_t matchUserId = (!allowWindowsHelloMatch_ && singleChipUser && matchStorageId != 0)
+                                     ? scopedUserDbId
+                                     : 0U;
+    if (matchUserId != 0) {
+        char scopeMsg[128];
+        snprintf(scopeMsg, sizeof(scopeMsg),
+                 "validity00ab: scoped on-chip match active (storage=%u user=%u)",
+                 matchStorageId, matchUserId);
+        log(scopeMsg);
     }
 
     while (!cancelRequested_.load() && !stopWorker_.load()) {
@@ -786,7 +810,7 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
         if (callbacks_.onFingerUp)
             callbacks_.onFingerUp();
 
-        auto m = proto_->matchFinger();
+        auto m = proto_->matchFinger(matchStorageId, matchUserId);
         (void)proto_->glowEndScan(nullptr);
 
         if (m.cancelled)

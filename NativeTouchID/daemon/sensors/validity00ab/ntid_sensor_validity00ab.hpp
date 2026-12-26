@@ -101,7 +101,8 @@ private:
     std::string hwProduct_;
     std::string hwSerial_;
     std::string calibFilePath_;
-    bool allowWindowsHelloMatch_ {true};
+    bool allowWindowsHelloMatch_ {false};
+    uint16_t storageDbId_ {0};
     uint16_t activeVendorID_ {0};
     uint16_t activeProductID_ {0};
     std::string serialStr_;

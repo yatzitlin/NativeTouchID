@@ -1148,23 +1148,46 @@ CaptureResult ValidityProto::capture(CaptureMode mode, FingerEventFn onFingerDow
     return res;
 }
 
-MatchResult ValidityProto::matchFinger() {
+MatchResult ValidityProto::matchFinger(uint16_t storageDbId,
+                                       uint16_t userDbId,
+                                       uint8_t subtypeFilter) {
     MatchResult res {};
+    uint32_t matchHandle = 0;
     auto cleanup = [&]() {
-        const uint8_t cmd62[5] = {0x62, 0x00, 0x00, 0x00, 0x00};
+        const uint8_t cmd62[5] = {
+            0x62,
+            static_cast<uint8_t>(matchHandle & 0xFFU),
+            static_cast<uint8_t>((matchHandle >> 8) & 0xFFU),
+            static_cast<uint8_t>((matchHandle >> 16) & 0xFFU),
+            static_cast<uint8_t>((matchHandle >> 24) & 0xFFU)
+        };
         std::vector<uint8_t> ignore;
         (void)tls_.cmd(usb_, cmd62, sizeof(cmd62), ignore, 2000, nullptr);
     };
 
-    // Match against any storage (0), any user (0).
+    // CmdMatch5E wire layout (13 bytes, LE):
+    //   [0]=0x5E, [1]=mode(0x02), [2]=subtype(0xFF=any),
+    //   [3..4]=storageDbId (0=any), [5..6]=userDbId (0=any),
+    //   [7..8]=flags(0x0001), [9..12]=payloadLen(0).
     const uint8_t cmd5e[13] = {
-        0x5E, 0x02, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00
+        0x5E,
+        0x02,
+        subtypeFilter,
+        static_cast<uint8_t>(storageDbId & 0xFFU),
+        static_cast<uint8_t>((storageDbId >> 8) & 0xFFU),
+        static_cast<uint8_t>(userDbId & 0xFFU),
+        static_cast<uint8_t>((userDbId >> 8) & 0xFFU),
+        0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00
     };
     std::vector<uint8_t> rsp;
     if (!tls_.cmd(usb_, cmd5e, sizeof(cmd5e), rsp, 5000, &res.error) ||
         !checkStatus(rsp, "matchFinger", &res.error)) {
         cleanup();
         return res;
+    }
+    if (rsp.size() >= 6) {
+        matchHandle = readLE32(rsp.data() + 2);
     }
 
     std::vector<uint8_t> pkt;
@@ -1192,7 +1215,13 @@ MatchResult ValidityProto::matchFinger() {
         return res;
     }
 
-    const uint8_t cmd60[5] = {0x60, 0x00, 0x00, 0x00, 0x00};
+    const uint8_t cmd60[5] = {
+        0x60,
+        static_cast<uint8_t>(matchHandle & 0xFFU),
+        static_cast<uint8_t>((matchHandle >> 8) & 0xFFU),
+        static_cast<uint8_t>((matchHandle >> 16) & 0xFFU),
+        static_cast<uint8_t>((matchHandle >> 24) & 0xFFU)
+    };
     std::vector<uint8_t> mrsp;
     if (!tls_.cmd(usb_, cmd60, sizeof(cmd60), mrsp, 5000, &res.error) ||
         !checkStatus(mrsp, "matchResult", &res.error)) {

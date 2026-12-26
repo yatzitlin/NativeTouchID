@@ -129,7 +129,11 @@ public:
     CaptureResult capture(CaptureMode mode, FingerEventFn onFingerDown = nullptr);
 
     // Run on-chip match after CaptureMode::Identify succeeded.
-    MatchResult matchFinger();
+    // Pass non-zero storageDbId + userDbId to scope matching to a single on-chip user
+    // (0 = unfiltered).
+    MatchResult matchFinger(uint16_t storageDbId = 0,
+                            uint16_t userDbId = 0,
+                            uint8_t subtypeFilter = 0xFFU);
 
     // Enrollment primitives.
     bool createEnrollment(std::string *errorOut = nullptr);
