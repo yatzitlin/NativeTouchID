@@ -28,6 +28,7 @@ Supported fingerprint sensors:
 | `goodix533c` | USB `27C6:533C` | Goodix `GF5288` / `GM168SEC` | Match-on-Host (Milan), TLS 1.2-PSK (Windows Hello dual-boot) |
 | `goodixmoc` | USB `27C6:5840`, `6014..6A94` | Goodix USB | Match-on-Chip, power-button shield |
 | `gxfp5a8b` | SPI `ACPI\GXFP5A8B` | Goodix `GF3268` / `GM168SEC` | Match-on-Host (Milan), TLS 1.2-PSK, sensor pairing |
+| `validity00ab` | USB `138A:00AB`, `06CB:00B7` | Synaptics / Validity `VFS7552` (`0xd51` / `0x969` / `0x199`) | Match-on-Chip (`StgWindsor`), TLS 1.2 ECDH-ECDSA, Windows Hello dual-boot & standalone macOS pairing ([docs](docs/validity00ab.md)) |
 
 #### Boot Arguments
 - `-ntidoff` to disable NativeTouchID
@@ -77,3 +78,4 @@ Repeat these steps if Windows writes a new PSK to the sensor:
 - [libfprint](https://gitlab.freedesktop.org/libfprint/libfprint) for ELAN USB, ELAN Match-on-Chip, and Goodix Match-on-Chip protocol references
 - [seaweeduk](https://github.com/seaweeduk) for [goodix53x5-libfprint](https://github.com/seaweeduk/goodix53x5-libfprint)
 - [vietnqw](https://github.com/vietnqw) for [lg-gram-fingerprint-linux](https://github.com/vietnqw/lg-gram-fingerprint-linux)
+- [uunicorn](https://github.com/uunicorn) for [python-validity](https://github.com/uunicorn/python-validity) (Synaptics / Validity VFS7552 protocol & pairing reference)
