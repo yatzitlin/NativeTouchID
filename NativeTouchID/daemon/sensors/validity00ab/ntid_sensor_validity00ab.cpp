@@ -8,11 +8,13 @@
 #include "ntid_sensor_validity00ab.hpp"
 
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <set>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <utility>
 
 #include "validity00ab_tables.hpp"
 
@@ -137,15 +139,17 @@ bool NTIDValidity00abSensor::probeHardwareSummary(std::string &summaryOut, std::
 bool NTIDValidity00abSensor::loadDmiConfig(const NTIDSensorInitOptions &options,
                                            std::string &productOut,
                                            std::string &serialOut,
-                                           std::string &configPathOut) {
+                                           std::string &configPathOut,
+                                           bool *allowWinHelloMatchOut) {
     configPathOut = options.driverOption("config_path");
     if (configPathOut.empty())
         configPathOut = kDefaultConfigPath;
 
     productOut = options.driverOption("hw_product");
     serialOut = options.driverOption("hw_serial");
+    std::string allowWinOpt = options.driverOption("allow_windows_hello_match");
 
-    if (productOut.empty() || serialOut.empty()) {
+    if (productOut.empty() || serialOut.empty() || (allowWinHelloMatchOut && allowWinOpt.empty())) {
         std::ifstream f(configPathOut);
         if (f.is_open()) {
             std::string line;
@@ -162,8 +166,17 @@ bool NTIDValidity00abSensor::loadDmiConfig(const NTIDSensorInitOptions &options,
                     productOut = val;
                 else if (key == "hw_serial" && serialOut.empty())
                     serialOut = val;
+                else if (key == "allow_windows_hello_match" && allowWinOpt.empty())
+                    allowWinOpt = val;
             }
         }
+    }
+
+    if (allowWinHelloMatchOut) {
+        if (allowWinOpt == "0" || allowWinOpt == "false" || allowWinOpt == "no" || allowWinOpt == "off")
+            *allowWinHelloMatchOut = false;
+        else
+            *allowWinHelloMatchOut = true;
     }
 
     return !productOut.empty() && !serialOut.empty();
@@ -292,7 +305,9 @@ bool NTIDValidity00abSensor::open(const NTIDSensorInitOptions &options,
     callbacks_ = callbacks;
 
     std::string configPath;
-    if (!loadDmiConfig(options, hwProduct_, hwSerial_, configPath)) {
+    allowWindowsHelloMatch_ = true;
+    staleDbCount_.store(0);
+    if (!loadDmiConfig(options, hwProduct_, hwSerial_, configPath, &allowWindowsHelloMatch_)) {
         if (errorOut) {
             *errorOut = "Missing real host DMI product/serial for Validity TLS key derivation. "
                         "Create " + configPath + " containing:\n"
@@ -340,7 +355,13 @@ std::string NTIDValidity00abSensor::serialNumber() const {
     return serialStr_.empty() ? std::string("VAL00AB0000000000001") : serialStr_;
 }
 
-std::string NTIDValidity00abSensor::statusSummary() const { return statusSummary_; }
+std::string NTIDValidity00abSensor::statusSummary() const {
+    const uint32_t stale = staleDbCount_.load();
+    if (stale == 0)
+        return statusSummary_;
+    return statusSummary_ + " [STALE_DB: " + std::to_string(stale) +
+           " missing on chip; re-enroll or run 'sudo ntidctl clear']";
+}
 
 bool NTIDValidity00abSensor::startEnroll(uint64_t opId,
                                          uint32_t uid,
@@ -668,6 +689,51 @@ void NTIDValidity00abSensor::runEnrollLoop(uint64_t opId, uint32_t uid) {
         opMode_ = OpMode::Idle;
 }
 
+void NTIDValidity00abSensor::checkGallerySyncLocked(const std::vector<NTIDIdentityBlob> &gallery) {
+    if (gallery.empty() || !proto_ || !usb_.isOpen()) {
+        staleDbCount_.store(0);
+        return;
+    }
+
+    validity00ab::UserStorage stg;
+    bool found = false;
+    if (!proto_->getUserStorage("StgWindsor", stg, found, nullptr))
+        return;
+
+    if (!found) {
+        staleDbCount_.store(static_cast<uint32_t>(gallery.size()));
+        log("validity00ab: WARNING on-chip StgWindsor missing while macOS has " +
+            std::to_string(gallery.size()) +
+            " enrolled finger(s) — sensor DB may have been reset; re-enroll in System Settings or run 'sudo ntidctl clear'");
+        return;
+    }
+
+    std::set<std::pair<uint16_t, uint16_t>> liveSlots;
+    for (uint16_t userDbId : stg.userDbids) {
+        validity00ab::UserRecord usr;
+        if (!proto_->getUser(userDbId, usr, nullptr))
+            continue;
+        for (const auto &f : usr.fingers)
+            liveSlots.insert({userDbId, f.subtype});
+    }
+
+    uint32_t missing = 0;
+    for (const auto &entry : gallery) {
+        TemplateMeta meta {};
+        if (decodeTemplateBlob(entry.data, meta) &&
+            liveSlots.find({meta.userDbId, meta.subtype}) == liveSlots.end()) {
+            missing++;
+        }
+    }
+
+    staleDbCount_.store(missing);
+    if (missing > 0) {
+        log("validity00ab: WARNING " + std::to_string(missing) + " of " + std::to_string(gallery.size()) +
+            " macOS enrolled finger(s) missing from on-chip DB (chip DB may have been reset from Windows); "
+            "re-enroll in System Settings or run 'sudo ntidctl clear'");
+    }
+}
+
 void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
                                           const std::vector<NTIDIdentityBlob> &gallery,
                                           bool extendEnroll) {
@@ -677,6 +743,18 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
         if (activeOpId_ == opId)
             opMode_ = OpMode::Idle;
         return;
+    }
+
+    checkGallerySyncLocked(gallery);
+
+    // Determine whether all enrolled macOS identities in this gallery belong to a single UID.
+    bool singleMacUid = !gallery.empty();
+    const uint32_t galleryUid = gallery.empty() ? 0U : gallery.front().uid;
+    for (size_t i = 1; i < gallery.size(); i++) {
+        if (gallery[i].uid != galleryUid) {
+            singleMacUid = false;
+            break;
+        }
     }
 
     while (!cancelRequested_.load() && !stopWorker_.load()) {
@@ -726,6 +804,38 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
             }
 
             if (matchedEntry) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "validity00ab: matched macOS on-chip user=%u subtype=0x%02x (uid=%u)",
+                         m.userId, m.subtype, matchedEntry->uid);
+                log(msg);
+            } else {
+                // On dual-boot Windows Hello + macOS systems, enrolling the same finger in both OSes
+                // causes the on-chip 0x5E matcher to often hit the earlier Windows Hello slot first.
+                // Inspect the matched user record: keep strict isolation against other macOS UIDs,
+                // while allowing a verified Windows Hello on-chip match on single-UID macOS galleries
+                // unless allow_windows_hello_match=0 is set in validity00ab.conf.
+                validity00ab::UserRecord chipUser;
+                bool gotUser = proto_->getUser(static_cast<uint16_t>(m.userId), chipUser, nullptr);
+                bool isOtherMacUser = gotUser && validity00ab::ValidityProto::isMacOsIdentityBytes(chipUser.identityBytes);
+                if (!isOtherMacUser && allowWindowsHelloMatch_ && singleMacUid) {
+                    matchedEntry = &gallery.front();
+                    char msg[160];
+                    snprintf(msg, sizeof(msg),
+                             "validity00ab: matched Windows Hello on-chip user=%u subtype=0x%02x -> mapped to macOS uid=%u",
+                             m.userId, m.subtype, matchedEntry->uid);
+                    log(msg);
+                } else {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg),
+                             "validity00ab: rejected on-chip match user=%u subtype=0x%02x (otherMac=%d allowWin=%d singleUid=%d)",
+                             m.userId, m.subtype, isOtherMacUser ? 1 : 0, allowWindowsHelloMatch_ ? 1 : 0,
+                             singleMacUid ? 1 : 0);
+                    log(msg);
+                }
+            }
+
+            if (matchedEntry) {
                 if (callbacks_.onMatchResult)
                     callbacks_.onMatchResult(opId, matchedEntry->uid, matchedEntry->uuid, nullptr);
                 if (!extendEnroll) {
@@ -737,7 +847,7 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
                 usleep(300000U);
                 continue;
             }
-            // Matched a non-macOS (e.g. Windows Hello) template — report no-match to macOS.
+
             if (callbacks_.onNoMatch)
                 callbacks_.onNoMatch(opId);
             usleep(250000U);
@@ -745,6 +855,7 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
         }
 
         if (m.noMatch) {
+            log("validity00ab: match returned no-match");
             if (callbacks_.onNoMatch)
                 callbacks_.onNoMatch(opId);
             usleep(250000U);
@@ -778,4 +889,97 @@ void NTIDValidity00abSensor::runPresenceLoop(uint64_t opId) {
             callbacks_.onFingerUp();
         usleep(200000U);
     }
+}
+
+bool NTIDValidity00abSensor::handleControlCommand(const std::string &cmd,
+                                                  const std::string &arg,
+                                                  std::string &replyOut) {
+    if (cmd == "db-info") {
+        cancelOperation(0);
+        std::lock_guard<std::mutex> hwLock(hwMutex_);
+        if (!proto_ || !usb_.isOpen()) {
+            replyOut = "error: validity00ab sensor is not open\n";
+            return true;
+        }
+
+        std::string err;
+        validity00ab::DbInfo info {};
+        if (!proto_->getDbInfo(info, &err)) {
+            replyOut = "error: getDbInfo failed: " + err + "\n";
+            return true;
+        }
+
+        char hdr[256];
+        snprintf(hdr, sizeof(hdr),
+                 "chip_db total=%u used=%u free=%u records=%u allow_windows_hello_match=%d stale_db=%u\n",
+                 info.total, info.used, info.free, info.records,
+                 allowWindowsHelloMatch_ ? 1 : 0, staleDbCount_.load());
+        replyOut = hdr;
+
+        validity00ab::UserStorage stg;
+        bool found = false;
+        if (!proto_->getUserStorage("StgWindsor", stg, found, &err)) {
+            replyOut += "error: getUserStorage failed: " + err + "\n";
+            return true;
+        }
+        if (!found) {
+            replyOut += "storage StgWindsor: not found (on-chip DB empty or reset)\n";
+            return true;
+        }
+
+        char stgBuf[128];
+        snprintf(stgBuf, sizeof(stgBuf), "storage StgWindsor dbid=%u users=%zu\n",
+                 stg.dbid, stg.userDbids.size());
+        replyOut += stgBuf;
+
+        for (uint16_t userDbId : stg.userDbids) {
+            validity00ab::UserRecord usr;
+            if (!proto_->getUser(userDbId, usr, nullptr)) {
+                replyOut += "  user=" + std::to_string(userDbId) + " (failed to read)\n";
+                continue;
+            }
+            const bool isMac = validity00ab::ValidityProto::isMacOsIdentityBytes(usr.identityBytes);
+            char uBuf[128];
+            snprintf(uBuf, sizeof(uBuf), "  user=%u owner=%s fingers=%zu\n",
+                     usr.dbid, isMac ? "macOS" : "Windows/Other", usr.fingers.size());
+            replyOut += uBuf;
+            for (const auto &f : usr.fingers) {
+                char fBuf[128];
+                snprintf(fBuf, sizeof(fBuf), "    finger=%u subtype=0x%02x size=%u\n",
+                         f.dbid, f.subtype, f.valueSize);
+                replyOut += fBuf;
+            }
+        }
+        return true;
+    }
+
+    if (cmd == "db-del") {
+        if (arg.empty()) {
+            replyOut = "usage: ntidctl db-del <record_dbid>  (run 'ntidctl db-info' first)\n";
+            return true;
+        }
+        char *endp = nullptr;
+        unsigned long val = strtoul(arg.c_str(), &endp, 10);
+        if (!endp || *endp != '\0' || val < 2 || val > 0xFFFFUL) {
+            replyOut = "error: invalid record dbid '" + arg + "'\n";
+            return true;
+        }
+        const uint16_t dbid = static_cast<uint16_t>(val);
+        cancelOperation(0);
+        std::lock_guard<std::mutex> hwLock(hwMutex_);
+        if (!proto_ || !usb_.isOpen()) {
+            replyOut = "error: validity00ab sensor is not open\n";
+            return true;
+        }
+        std::string err;
+        if (!proto_->delRecord(dbid, &err)) {
+            replyOut = "error: delRecord(" + std::to_string(dbid) + ") failed: " + err + "\n";
+            return true;
+        }
+        log("validity00ab: manually deleted on-chip record " + std::to_string(dbid));
+        replyOut = "ok: deleted on-chip record " + std::to_string(dbid) + "\n";
+        return true;
+    }
+
+    return false;
 }

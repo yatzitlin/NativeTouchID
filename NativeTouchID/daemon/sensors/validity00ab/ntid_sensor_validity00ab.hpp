@@ -60,6 +60,7 @@ public:
     void prepareForSleep() override;
     void handleWake() override;
 
+    bool handleControlCommand(const std::string &cmd, const std::string &arg, std::string &replyOut) override;
     bool probeHardwareSummary(std::string &summaryOut, std::string *errorOut = nullptr) const override;
 
 private:
@@ -88,7 +89,9 @@ private:
     static bool loadDmiConfig(const NTIDSensorInitOptions &options,
                               std::string &productOut,
                               std::string &serialOut,
-                              std::string &configPathOut);
+                              std::string &configPathOut,
+                              bool *allowWinHelloMatchOut = nullptr);
+    void checkGallerySyncLocked(const std::vector<NTIDIdentityBlob> &gallery);
     static std::vector<uint8_t> encodeTemplateBlob(const TemplateMeta &meta);
     static bool decodeTemplateBlob(const std::vector<uint8_t> &blob, TemplateMeta &metaOut);
 
@@ -98,10 +101,12 @@ private:
     std::string hwProduct_;
     std::string hwSerial_;
     std::string calibFilePath_;
+    bool allowWindowsHelloMatch_ {true};
     uint16_t activeVendorID_ {0};
     uint16_t activeProductID_ {0};
     std::string serialStr_;
     std::string statusSummary_;
+    std::atomic<uint32_t> staleDbCount_ {0};
 
     mutable std::mutex hwMutex_;
     NTIDUSBDevice usb_;
