@@ -102,6 +102,26 @@ struct EnrollStepResult {
     std::string error;
 };
 
+struct FlashPartitionInfo {
+    uint8_t id {0};
+    uint8_t type {0};
+    uint16_t accessLvl {0};
+    uint32_t offset {0};
+    uint32_t size {0};
+};
+
+struct FlashInfo {
+    std::string icName;
+    uint32_t size {0};
+    uint32_t sectorSize {0};
+    uint8_t sectorEraseCmd {0};
+    uint16_t jid0 {0};
+    uint16_t jid1 {0};
+    uint16_t blocks {0};
+    uint16_t blockSize {0};
+    std::vector<FlashPartitionInfo> partitions;
+};
+
 class ValidityProto {
 public:
     using LogFn = std::function<void(const std::string &)>;
@@ -114,6 +134,16 @@ public:
 
     // Read plaintext TLS flash partition 1 (0x1000 bytes).
     bool readTlsFlash(std::vector<uint8_t> &flashOut, std::string *errorOut = nullptr);
+
+    // Inspect SPI flash IC and partition table (cmd 0x3E; works pre-TLS and post-TLS).
+    bool getFlashInfo(FlashInfo &out, std::string *errorOut = nullptr);
+
+    // Factory-reset sensor flash (wipes partitions, TLS pairing, and all fingerprints) and reboot.
+    bool factoryReset(std::string *errorOut = nullptr);
+
+    // Partition a blank/factory-reset sensor and pair it with the current GWK (hw_product + hw_serial),
+    // writing partition 1 TLS certs/keys and rebooting.
+    bool initFlashAndPair(std::string *errorOut = nullptr);
 
     // Post-TLS sensor initialization, geometry resolution, factory bits, and calibration.
     bool openSensor(const std::string &calibFilePath, std::string *errorOut = nullptr);

@@ -64,6 +64,10 @@ public:
 
     bool handleControlCommand(const std::string &cmd, const std::string &arg, std::string &replyOut) override;
     bool probeHardwareSummary(std::string &summaryOut, std::string *errorOut = nullptr) const override;
+    bool runStandaloneTool(const std::string &tool,
+                           const std::string &arg,
+                           std::string &outputOut,
+                           std::string *errorOut = nullptr) const override;
 
 private:
     enum class OpMode {

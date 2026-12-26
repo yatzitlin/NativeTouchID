@@ -76,6 +76,56 @@ bool findMatchingUSBDevice(uint16_t &vidOut, uint16_t &pidOut, NTIDUSBDeviceInfo
     return false;
 }
 
+bool openValidityUsbWithRetry(NTIDUSBDevice &usb,
+                              uint16_t &vidOut,
+                              uint16_t &pidOut,
+                              int maxAttempts,
+                              useconds_t delayUs,
+                              std::string *errorOut) {
+    std::string lastErr;
+    for (int attempt = 0; attempt < maxAttempts; attempt++) {
+        uint16_t vid = 0, pid = 0;
+        if (findMatchingUSBDevice(vid, pid)) {
+            if (usb.openWithEndpoints(vid,
+                                      pid,
+                                      validity00ab::kInterfaceNumber,
+                                      validity00ab::kEpBulkOut,
+                                      validity00ab::kEpBulkIn,
+                                      validity00ab::kEpBulkInCalib,
+                                      validity00ab::kEpInterruptIn,
+                                      true,
+                                      &lastErr)) {
+                vidOut = vid;
+                pidOut = pid;
+                return true;
+            }
+        } else {
+            lastErr = "Validity 138a:00ab / 06cb:00b7 USB device not found";
+        }
+        if (attempt + 1 < maxAttempts)
+            usleep(delayUs);
+    }
+    if (errorOut)
+        *errorOut = lastErr;
+    return false;
+}
+
+std::string formatFlashInfo(const validity00ab::FlashInfo &info) {
+    char hdr[192];
+    snprintf(hdr, sizeof(hdr),
+             "flash_ic=%s size=%u sector_size=0x%x erase_cmd=0x%02x jedec=0x%04x:0x%04x partitions=%zu\n",
+             info.icName.c_str(), info.size, info.sectorSize, info.sectorEraseCmd,
+             info.jid0, info.jid1, info.partitions.size());
+    std::string out = hdr;
+    for (const auto &p : info.partitions) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "  part=%u type=%u access=%u offset=0x%08x size=0x%08x\n",
+                 p.id, p.type, p.accessLvl, p.offset, p.size);
+        out += buf;
+    }
+    return out;
+}
+
 } // namespace
 
 NTIDValidity00abSensor::~NTIDValidity00abSensor() { close(); }
@@ -1144,5 +1194,244 @@ bool NTIDValidity00abSensor::handleControlCommand(const std::string &cmd,
         return true;
     }
 
+    if (cmd == "flash-info") {
+        cancelOperation(0);
+        std::lock_guard<std::mutex> hwLock(hwMutex_);
+        if (!proto_ || !usb_.isOpen()) {
+            replyOut = "error: validity00ab sensor is not open\n";
+            return true;
+        }
+        std::string err;
+        validity00ab::FlashInfo info {};
+        if (!proto_->getFlashInfo(info, &err)) {
+            replyOut = "error: getFlashInfo failed: " + err + "\n";
+            return true;
+        }
+        replyOut = formatFlashInfo(info);
+        return true;
+    }
+
+    if (cmd == "factory-reset") {
+        if (arg != "--confirm") {
+            replyOut = "WARNING: factory-reset WIPES SPI flash, TLS pairing, and ALL fingerprints "
+                       "(including Windows Hello).\n"
+                       "Do NOT run this on a working dual-boot machine unless you intend to re-pair.\n"
+                       "Run 'sudo ntidctl factory-reset --confirm' to proceed.\n";
+            return true;
+        }
+        cancelOperation(0);
+        std::lock_guard<std::mutex> hwLock(hwMutex_);
+        if (!proto_ || !usb_.isOpen()) {
+            replyOut = "error: validity00ab sensor is not open\n";
+            return true;
+        }
+        std::string err;
+        if (!proto_->factoryReset(&err)) {
+            replyOut = "error: factoryReset failed: " + err + "\n";
+            return true;
+        }
+        usb_.close();
+        proto_.reset();
+        tls_.reset();
+        staleDbCount_.store(0);
+        replyOut = "ok: sensor factory-reset complete and rebooted into blank state. "
+                   "Run 'sudo /usr/local/libexec/ntidd --sensor validity00ab --tool factory-pair confirm' "
+                   "(or pair in Windows Hello) to re-pair.\n";
+        return true;
+    }
+
+    if (cmd == "factory-pair") {
+        if (arg != "--confirm") {
+            replyOut = "WARNING: factory-pair WIPES SPI flash, replaces TLS pairing keys, and deletes "
+                       "ALL fingerprints (including Windows Hello).\n"
+                       "Do NOT run this on a working dual-boot machine (use 'db-reset --confirm' instead "
+                       "to keep Windows Hello pairing).\n"
+                       "Run 'sudo ntidctl factory-pair --confirm' to proceed.\n";
+            return true;
+        }
+        if (hwProduct_.empty() || hwSerial_.empty()) {
+            replyOut = "error: hw_product / hw_serial missing in " + std::string(kDefaultConfigPath) + "\n";
+            return true;
+        }
+        cancelOperation(0);
+        {
+            std::lock_guard<std::mutex> hwLock(hwMutex_);
+            if (!proto_ || !usb_.isOpen()) {
+                replyOut = "error: validity00ab sensor is not open\n";
+                return true;
+            }
+            std::string err;
+            validity00ab::FlashInfo info {};
+            if (!proto_->getFlashInfo(info, &err)) {
+                replyOut = "error: getFlashInfo failed: " + err + "\n";
+                return true;
+            }
+            if (!info.partitions.empty()) {
+                log("validity00ab: factory-pair resetting existing flash partitions");
+                if (!proto_->factoryReset(&err)) {
+                    replyOut = "error: factoryReset failed: " + err + "\n";
+                    return true;
+                }
+                usb_.close();
+                proto_.reset();
+                tls_.reset();
+                usleep(1500000U);
+                uint16_t vid = 0, pid = 0;
+                if (!openValidityUsbWithRetry(usb_, vid, pid, 16, 500000U, &err)) {
+                    replyOut = "error: sensor did not re-enumerate after factory-reset: " + err + "\n";
+                    return true;
+                }
+                proto_ = std::make_unique<validity00ab::ValidityProto>(
+                    usb_, tls_, cancelRequested_, [this](const std::string &m) { log(m); });
+            }
+
+            tls_.reset();
+            tls_.setHwKey(hwProduct_, hwSerial_);
+            if (!proto_->initFlashAndPair(&err)) {
+                replyOut = "error: initFlashAndPair failed: " + err + "\n";
+                return true;
+            }
+
+            usb_.close();
+            proto_.reset();
+            tls_.reset();
+            staleDbCount_.store(0);
+            if (!calibFilePath_.empty())
+                (void)unlink(calibFilePath_.c_str());
+        }
+
+        usleep(1500000U);
+        std::string reopenErr;
+        bool reopened = false;
+        for (int attempt = 0; attempt < 6; attempt++) {
+            if (openHardwareSession(&reopenErr)) {
+                reopened = true;
+                break;
+            }
+            usleep(500000U);
+        }
+        if (reopened) {
+            replyOut = "ok: sensor factory-paired with product='" + hwProduct_ +
+                       "' and reconnected cleanly; run 'sudo ntidctl clear' to clear old macOS identities\n";
+        } else {
+            replyOut = "ok: sensor factory-paired with product='" + hwProduct_ +
+                       "' (rebooted; reopen failed: " + reopenErr + " — restart ntidd)\n";
+        }
+        return true;
+    }
+
     return false;
+}
+
+bool NTIDValidity00abSensor::runStandaloneTool(const std::string &tool,
+                                               const std::string &arg,
+                                               std::string &outputOut,
+                                               std::string *errorOut) const {
+    if (tool == "flash-info") {
+        NTIDUSBDevice usb;
+        uint16_t vid = 0, pid = 0;
+        if (!openValidityUsbWithRetry(usb, vid, pid, 3, 300000U, errorOut))
+            return false;
+        validity00ab::ValidityTls tls;
+        std::atomic<bool> cancelFlag {false};
+        validity00ab::ValidityProto proto(usb, tls, cancelFlag);
+        validity00ab::FlashInfo info {};
+        bool ok = proto.getFlashInfo(info, errorOut);
+        usb.close();
+        if (!ok)
+            return false;
+        outputOut = formatFlashInfo(info);
+        return true;
+    }
+
+    if (tool == "factory-reset") {
+        if (arg != "confirm" && arg != "--confirm") {
+            outputOut = "WARNING: factory-reset WIPES SPI flash, TLS pairing, and ALL fingerprints "
+                        "(including Windows Hello).\n"
+                        "Stop ntidd first, then run:\n"
+                        "  sudo /usr/local/libexec/ntidd --sensor validity00ab --tool factory-reset confirm\n";
+            return true;
+        }
+        NTIDUSBDevice usb;
+        uint16_t vid = 0, pid = 0;
+        if (!openValidityUsbWithRetry(usb, vid, pid, 3, 300000U, errorOut))
+            return false;
+        validity00ab::ValidityTls tls;
+        std::atomic<bool> cancelFlag {false};
+        validity00ab::ValidityProto proto(usb, tls, cancelFlag, [](const std::string &m) {
+            fprintf(stderr, "%s\n", m.c_str());
+        });
+        bool ok = proto.factoryReset(errorOut);
+        usb.close();
+        if (!ok)
+            return false;
+        outputOut = "ok: sensor factory-reset complete and rebooted into blank state.\n";
+        return true;
+    }
+
+    if (tool == "factory-pair") {
+        if (arg != "confirm" && arg != "--confirm") {
+            outputOut = "WARNING: factory-pair WIPES SPI flash, replaces TLS pairing keys, and deletes "
+                        "ALL fingerprints (including Windows Hello).\n"
+                        "Use this ONLY on macOS-only machines or blank/unpaired sensors.\n"
+                        "Stop ntidd first, then run:\n"
+                        "  sudo /usr/local/libexec/ntidd --sensor validity00ab --tool factory-pair confirm\n";
+            return true;
+        }
+
+        NTIDSensorInitOptions emptyOpts {};
+        std::string prod, ser, cfgPath;
+        if (!loadDmiConfig(emptyOpts, prod, ser, cfgPath)) {
+            if (errorOut) {
+                *errorOut = "Missing hw_product / hw_serial in " + cfgPath +
+                            " (create it before running factory-pair)";
+            }
+            return false;
+        }
+
+        NTIDUSBDevice usb;
+        uint16_t vid = 0, pid = 0;
+        if (!openValidityUsbWithRetry(usb, vid, pid, 5, 400000U, errorOut))
+            return false;
+
+        validity00ab::ValidityTls tls;
+        std::atomic<bool> cancelFlag {false};
+        auto logStderr = [](const std::string &m) { fprintf(stderr, "%s\n", m.c_str()); };
+        validity00ab::ValidityProto proto(usb, tls, cancelFlag, logStderr);
+
+        validity00ab::FlashInfo info {};
+        if (!proto.getFlashInfo(info, errorOut)) {
+            usb.close();
+            return false;
+        }
+
+        if (!info.partitions.empty()) {
+            fprintf(stderr, "validity00ab: sensor has %zu existing partition(s); performing factory-reset first\n",
+                    info.partitions.size());
+            if (!proto.factoryReset(errorOut)) {
+                usb.close();
+                return false;
+            }
+            usb.close();
+            usleep(1500000U);
+            if (!openValidityUsbWithRetry(usb, vid, pid, 16, 500000U, errorOut))
+                return false;
+        }
+
+        tls.reset();
+        tls.setHwKey(prod, ser);
+        validity00ab::ValidityProto pairProto(usb, tls, cancelFlag, logStderr);
+        if (!pairProto.initFlashAndPair(errorOut)) {
+            usb.close();
+            return false;
+        }
+        usb.close();
+        (void)unlink(kDefaultCalibPath);
+
+        outputOut = "ok: sensor factory-paired cleanly with product='" + prod + "' (from " + cfgPath +
+                    ").\nThe sensor has rebooted; start ntidd and enroll fingerprints in macOS System Settings.\n";
+        return true;
+    }
+
+    return INTIDSensorDriver::runStandaloneTool(tool, arg, outputOut, errorOut);
 }

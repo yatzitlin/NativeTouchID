@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "validity00ab_pair_tables.hpp"
 #include "validity00ab_tables.hpp"
 
 namespace validity00ab {
@@ -28,6 +29,18 @@ inline uint16_t readLE16(const uint8_t *p) {
 inline uint32_t readLE32(const uint8_t *p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline void appendLE16(std::vector<uint8_t> &v, uint16_t val) {
+    v.push_back(static_cast<uint8_t>(val & 0xFFU));
+    v.push_back(static_cast<uint8_t>((val >> 8) & 0xFFU));
+}
+
+inline void appendLE32(std::vector<uint8_t> &v, uint32_t val) {
+    v.push_back(static_cast<uint8_t>(val & 0xFFU));
+    v.push_back(static_cast<uint8_t>((val >> 8) & 0xFFU));
+    v.push_back(static_cast<uint8_t>((val >> 16) & 0xFFU));
+    v.push_back(static_cast<uint8_t>((val >> 24) & 0xFFU));
 }
 
 inline uint16_t readBE16(const uint8_t *p) {
@@ -629,7 +642,10 @@ bool ValidityTls::handlePrivBlob(const uint8_t *body, size_t len, std::string *e
         privKey_ = nullptr;
     }
     privKey_ = createP256PrivateKey(x963Priv, errorOut);
-    return privKey_ != nullptr;
+    if (!privKey_)
+        return false;
+    privBlob_.assign(body, body + len);
+    return true;
 }
 
 bool ValidityTls::handleEcdhBlob(const uint8_t *body, size_t len, std::string *errorOut) {
@@ -681,12 +697,17 @@ bool ValidityTls::handleEcdhBlob(const uint8_t *body, size_t len, std::string *e
         ecdhPubKey_ = nullptr;
     }
     ecdhPubKey_ = createP256PublicKey(uncompressed, errorOut);
-    return ecdhPubKey_ != nullptr;
+    if (!ecdhPubKey_)
+        return false;
+    ecdhBlob_.assign(body, body + len);
+    return true;
 }
 
 bool ValidityTls::parseTlsFlash(const std::vector<uint8_t> &flashData, std::string *errorOut) {
     releaseKeys();
     tlsCert_.clear();
+    privBlob_.clear();
+    ecdhBlob_.clear();
 
     bool seenCert = false;
     bool seenPriv = false;
@@ -736,10 +757,244 @@ bool ValidityTls::parseTlsFlash(const std::vector<uint8_t> &flashData, std::stri
     if (!seenCert || !seenPriv || !seenEcdh) {
         if (errorOut) {
             *errorOut = "TLS partition on sensor is uninitialized or incomplete "
-                        "(pair the sensor once in Windows Hello first)";
+                        "(pair in Windows Hello, or run 'sudo /usr/local/libexec/ntidd "
+                        "--sensor validity00ab --tool factory-pair confirm' on macOS-only machines)";
         }
         return false;
     }
+    return true;
+}
+
+bool ValidityTls::rawCmd(NTIDUSBDevice &usb,
+                         const uint8_t *payload,
+                         size_t length,
+                         std::vector<uint8_t> &responseOut,
+                         uint32_t timeoutMs,
+                         std::string *errorOut) {
+    return usbRawCmd(usb, payload, length, responseOut, timeoutMs, errorOut);
+}
+
+bool ValidityTls::generateClientKeypair(uint8_t xBEOut[32],
+                                        uint8_t yBEOut[32],
+                                        uint8_t dBEOut[32],
+                                        std::string *errorOut) const {
+    const void *keys[] = {kSecAttrKeyType, kSecAttrKeySizeInBits};
+    int bits = 256;
+    CFNumberRef bitsNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bits);
+    const void *vals[] = {kSecAttrKeyTypeECSECPrimeRandom, bitsNum};
+    CFDictionaryRef attrs = CFDictionaryCreate(
+        kCFAllocatorDefault, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+    CFErrorRef err = nullptr;
+    SecKeyRef key = SecKeyCreateRandomKey(attrs, &err);
+    CFRelease(attrs);
+    CFRelease(bitsNum);
+    if (!key) {
+        if (errorOut)
+            *errorOut = "SecKeyCreateRandomKey(P-256) failed: " + cfErrorDescription(err);
+        if (err)
+            CFRelease(err);
+        return false;
+    }
+
+    CFDataRef raw = SecKeyCopyExternalRepresentation(key, &err);
+    CFRelease(key);
+    if (!raw) {
+        if (errorOut)
+            *errorOut = "SecKeyCopyExternalRepresentation(P-256) failed: " + cfErrorDescription(err);
+        if (err)
+            CFRelease(err);
+        return false;
+    }
+
+    bool ok = false;
+    if (CFDataGetLength(raw) == 97) {
+        const uint8_t *p = CFDataGetBytePtr(raw);
+        if (p && p[0] == 0x04U) {
+            memcpy(xBEOut, p + 1, 32);
+            memcpy(yBEOut, p + 33, 32);
+            memcpy(dBEOut, p + 65, 32);
+            ok = true;
+        }
+    }
+    CFRelease(raw);
+    if (!ok && errorOut)
+        *errorOut = "Unexpected P-256 external key representation";
+    return ok;
+}
+
+bool ValidityTls::buildHsSignedCert(const uint8_t xBE[32],
+                                    const uint8_t yBE[32],
+                                    std::vector<uint8_t> &certOut,
+                                    std::string *errorOut) const {
+    // Message layout (184 bytes): <LL(0x17, 0x20) + x_LE(32) + zeroes(0x24) + y_LE(32) + zeroes(0x4C).
+    std::vector<uint8_t> msg;
+    msg.reserve(444);
+    appendLE32(msg, 0x17U);
+    appendLE32(msg, 0x20U);
+    for (int i = 0; i < 32; i++)
+        msg.push_back(xBE[31 - i]);
+    msg.insert(msg.end(), 0x24U, 0x00U);
+    for (int i = 0; i < 32; i++)
+        msg.push_back(yBE[31 - i]);
+    msg.insert(msg.end(), 0x4CU, 0x00U);
+
+    // Derive hardcoded HS signing key scalar: prf(pwd[0..15], "HS_KEY_PAIR_GEN" || pwd[16..31] || 0xAA 0xAA, 32) reversed.
+    std::vector<uint8_t> seed;
+    const char *label = "HS_KEY_PAIR_GEN";
+    seed.insert(seed.end(), label, label + 15);
+    seed.insert(seed.end(), kPasswordHardcoded + 16, kPasswordHardcoded + 32);
+    seed.push_back(0xAAU);
+    seed.push_back(0xAAU);
+
+    std::vector<uint8_t> hsLE = prf(kPasswordHardcoded, 16, seed.data(), seed.size(), 32);
+    uint8_t hsDBE[32] {};
+    for (int i = 0; i < 32; i++)
+        hsDBE[i] = hsLE[31 - i];
+
+    uint8_t hsXBE[32] {};
+    uint8_t hsYBE[32] {};
+    if (!p256DerivePublicFromPrivate(hsDBE, hsXBE, hsYBE)) {
+        if (errorOut)
+            *errorOut = "Failed to derive HS signing public key";
+        return false;
+    }
+
+    uint8_t x963Hs[97] {};
+    x963Hs[0] = 0x04U;
+    memcpy(x963Hs + 1, hsXBE, 32);
+    memcpy(x963Hs + 33, hsYBE, 32);
+    memcpy(x963Hs + 65, hsDBE, 32);
+
+    SecKeyRef hsKey = createP256PrivateKey(x963Hs, errorOut);
+    if (!hsKey)
+        return false;
+
+    CFDataRef msgData = CFDataCreate(kCFAllocatorDefault, msg.data(), static_cast<CFIndex>(msg.size()));
+    CFErrorRef err = nullptr;
+    CFDataRef sigData = SecKeyCreateSignature(
+        hsKey, kSecKeyAlgorithmECDSASignatureMessageX962SHA256, msgData, &err);
+    CFRelease(msgData);
+    CFRelease(hsKey);
+    if (!sigData) {
+        if (errorOut)
+            *errorOut = "SecKeyCreateSignature(HS cert) failed: " + cfErrorDescription(err);
+        if (err)
+            CFRelease(err);
+        return false;
+    }
+
+    const size_t sigLen = static_cast<size_t>(CFDataGetLength(sigData));
+    const uint8_t *sigPtr = CFDataGetBytePtr(sigData);
+    appendLE32(msg, static_cast<uint32_t>(sigLen));
+    msg.insert(msg.end(), sigPtr, sigPtr + sigLen);
+    CFRelease(sigData);
+
+    if (msg.size() > 444U) {
+        if (errorOut)
+            *errorOut = "HS-signed client certificate exceeds 444 bytes";
+        return false;
+    }
+    msg.resize(444U, 0x00U);
+    certOut = std::move(msg);
+    return true;
+}
+
+bool ValidityTls::encryptClientPrivateKey(const uint8_t xBE[32],
+                                          const uint8_t yBE[32],
+                                          const uint8_t dBE[32],
+                                          std::vector<uint8_t> &privBlobOut,
+                                          std::string *errorOut) const {
+    // Plaintext: x_LE(32) || y_LE(32) || d_LE(32) + PKCS#7 pad (16 bytes of 0x10) = 112 bytes.
+    std::vector<uint8_t> plain;
+    plain.reserve(112);
+    for (int i = 0; i < 32; i++)
+        plain.push_back(xBE[31 - i]);
+    for (int i = 0; i < 32; i++)
+        plain.push_back(yBE[31 - i]);
+    for (int i = 0; i < 32; i++)
+        plain.push_back(dBE[31 - i]);
+    const uint8_t padLen = static_cast<uint8_t>(16U - (plain.size() % 16U));
+    plain.insert(plain.end(), padLen, padLen);
+
+    uint8_t iv[16] {};
+    if (SecRandomCopyBytes(kSecRandomDefault, sizeof(iv), iv) != errSecSuccess) {
+        if (errorOut)
+            *errorOut = "SecRandomCopyBytes(IV) failed";
+        return false;
+    }
+
+    std::vector<uint8_t> ct;
+    if (!aes256CbcEncrypt(pskEncKey_, iv, plain.data(), plain.size(), ct)) {
+        if (errorOut)
+            *errorOut = "AES-256-CBC encrypt of client private key failed";
+        return false;
+    }
+
+    std::vector<uint8_t> c;
+    c.reserve(16 + ct.size());
+    c.insert(c.end(), iv, iv + 16);
+    c.insert(c.end(), ct.begin(), ct.end());
+
+    uint8_t sig[32] {};
+    hmacSha256(pskValKey_, 32, c.data(), c.size(), sig);
+
+    privBlobOut.clear();
+    privBlobOut.reserve(1 + c.size() + 32);
+    privBlobOut.push_back(0x02U);
+    privBlobOut.insert(privBlobOut.end(), c.begin(), c.end());
+    privBlobOut.insert(privBlobOut.end(), sig, sig + 32);
+    return true;
+}
+
+void ValidityTls::setClientCert(const uint8_t *data, size_t len) {
+    tlsCert_.assign(data, data + len);
+}
+
+bool ValidityTls::loadPrivBlob(const std::vector<uint8_t> &blob, std::string *errorOut) {
+    return handlePrivBlob(blob.data(), blob.size(), errorOut);
+}
+
+bool ValidityTls::loadEcdhBlob(const std::vector<uint8_t> &blob, std::string *errorOut) {
+    return handleEcdhBlob(blob.data(), blob.size(), errorOut);
+}
+
+bool ValidityTls::makeTlsFlash(std::vector<uint8_t> &flashOut, std::string *errorOut) const {
+    if (privBlob_.empty() || tlsCert_.empty() || ecdhBlob_.empty()) {
+        if (errorOut)
+            *errorOut = "TLS flash build requires privBlob, tlsCert, and ecdhBlob";
+        return false;
+    }
+
+    auto appendBlock = [](std::vector<uint8_t> &dst, uint16_t id, const uint8_t *body, size_t len) {
+        appendLE16(dst, id);
+        appendLE16(dst, static_cast<uint16_t>(len));
+        uint8_t digest[32] {};
+        CC_SHA256(body, static_cast<CC_LONG>(len), digest);
+        dst.insert(dst.end(), digest, digest + 32);
+        dst.insert(dst.end(), body, body + len);
+    };
+
+    std::vector<uint8_t> out;
+    out.reserve(0x1000U);
+    const uint8_t zero1[1] = {0x00U};
+    const std::vector<uint8_t> zeroes256(0x100U, 0x00U);
+
+    appendBlock(out, 0U, zero1, sizeof(zero1));
+    appendBlock(out, 4U, privBlob_.data(), privBlob_.size());
+    appendBlock(out, 3U, tlsCert_.data(), tlsCert_.size());
+    appendBlock(out, 5U, kCrtHardcoded, sizeof(kCrtHardcoded));
+    appendBlock(out, 1U, zeroes256.data(), zeroes256.size());
+    appendBlock(out, 2U, zeroes256.data(), zeroes256.size());
+    appendBlock(out, 6U, ecdhBlob_.data(), ecdhBlob_.size());
+
+    if (out.size() > 0x1000U) {
+        if (errorOut)
+            *errorOut = "Constructed TLS flash partition exceeds 0x1000 bytes";
+        return false;
+    }
+    out.resize(0x1000U, 0xFFU);
+    flashOut = std::move(out);
     return true;
 }
 

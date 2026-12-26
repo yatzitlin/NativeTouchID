@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "validity00ab_pair_tables.hpp"
 #include "validity00ab_tables.hpp"
 
 namespace validity00ab {
@@ -1016,6 +1017,254 @@ bool ValidityProto::reboot(std::string *errorOut) {
     if (!tls_.cmd(usb_, c, 3, rsp, 2000, errorOut))
         return false;
     return checkStatus(rsp, "reboot", errorOut);
+}
+
+bool ValidityProto::getFlashInfo(FlashInfo &out, std::string *errorOut) {
+    out = FlashInfo {};
+    const uint8_t cmd = 0x3EU;
+    std::vector<uint8_t> rsp;
+    if (!tls_.cmd(usb_, &cmd, 1, rsp, 5000, errorOut) || !checkStatus(rsp, "getFlashInfo", errorOut))
+        return false;
+    if (rsp.size() < 2U + 14U) {
+        if (errorOut)
+            *errorOut = "getFlashInfo response too short";
+        return false;
+    }
+
+    const uint8_t *hdr = rsp.data() + 2;
+    out.jid0 = readLE16(hdr + 0);
+    out.jid1 = readLE16(hdr + 2);
+    out.blocks = readLE16(hdr + 4);
+    out.blockSize = readLE16(hdr + 8);
+    const uint16_t pcnt = readLE16(hdr + 12);
+    const uint32_t totalSize = static_cast<uint32_t>(out.blocks) * static_cast<uint32_t>(out.blockSize);
+
+    const FlashIcEntry *matchedIc = nullptr;
+    for (const auto &ic : kFlashIcTable) {
+        if (ic.jid0 == out.jid0 && ic.jid1 == out.jid1 && ic.size == totalSize) {
+            matchedIc = &ic;
+            break;
+        }
+    }
+    if (!matchedIc) {
+        if (errorOut) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "Unknown SPI flash IC (JEDEC=0x%04x:0x%04x, size=%ux%u)",
+                     out.jid0, out.jid1, out.blocks, out.blockSize);
+            *errorOut = buf;
+        }
+        return false;
+    }
+
+    out.icName = matchedIc->name;
+    out.size = matchedIc->size;
+    out.sectorSize = matchedIc->sectorSize;
+    out.sectorEraseCmd = matchedIc->sectorEraseCmd;
+
+    const size_t partStart = 2U + 14U;
+    if (partStart + static_cast<size_t>(pcnt) * 12U > rsp.size()) {
+        if (errorOut)
+            *errorOut = "getFlashInfo partition table truncated";
+        return false;
+    }
+    for (uint16_t i = 0; i < pcnt; i++) {
+        const uint8_t *p = rsp.data() + partStart + static_cast<size_t>(i) * 12U;
+        FlashPartitionInfo pi {};
+        pi.id = p[0];
+        pi.type = p[1];
+        pi.accessLvl = readLE16(p + 2);
+        pi.offset = readLE32(p + 4);
+        pi.size = readLE32(p + 8);
+        out.partitions.push_back(pi);
+    }
+    return true;
+}
+
+bool ValidityProto::factoryReset(std::string *errorOut) {
+    tls_.reset();
+    std::vector<uint8_t> rsp;
+
+    log("validity00ab: factoryReset step 1/3 sending reset_blob");
+    if (!tls_.rawCmd(usb_, kResetBlob, sizeof(kResetBlob), rsp, 15000, errorOut) ||
+        !checkStatus(rsp, "factoryReset reset_blob", errorOut)) {
+        return false;
+    }
+
+    log("validity00ab: factoryReset step 2/3 wiping flash partition table (cmd 0x10)");
+    uint8_t cmd10[1 + 0x61] {};
+    cmd10[0] = 0x10U;
+    if (!tls_.rawCmd(usb_, cmd10, sizeof(cmd10), rsp, 15000, errorOut) ||
+        !checkStatus(rsp, "factoryReset cmd 0x10", errorOut)) {
+        return false;
+    }
+
+    log("validity00ab: factoryReset step 3/3 rebooting sensor");
+    (void)reboot(nullptr);
+    return true;
+}
+
+bool ValidityProto::initFlashAndPair(std::string *errorOut) {
+    tls_.reset();
+
+    FlashInfo info {};
+    if (!getFlashInfo(info, errorOut))
+        return false;
+
+    if (!info.partitions.empty()) {
+        if (errorOut) {
+            *errorOut = "Sensor flash already has " + std::to_string(info.partitions.size()) +
+                        " partition(s); run factory-reset first";
+        }
+        return false;
+    }
+
+    log("validity00ab: initFlashAndPair detected blank flash IC " + info.icName +
+        " (" + std::to_string(info.size) + " bytes)");
+
+    std::vector<uint8_t> rsp;
+    if (!tls_.rawCmd(usb_, kResetBlob, sizeof(kResetBlob), rsp, 15000, errorOut) ||
+        !checkStatus(rsp, "initFlash reset_blob", errorOut)) {
+        return false;
+    }
+
+    uint8_t xBE[32] {}, yBE[32] {}, dBE[32] {};
+    if (!tls_.generateClientKeypair(xBE, yBE, dBE, errorOut))
+        return false;
+
+    auto appendTlv = [](std::vector<uint8_t> &dst, uint16_t id, const uint8_t *buf, size_t len) {
+        appendLE16(dst, id);
+        appendLE16(dst, static_cast<uint16_t>(len));
+        dst.insert(dst.end(), buf, buf + len);
+    };
+
+    // TLV 0: flash parameters (<LLxxBx, 12 bytes)
+    std::vector<uint8_t> flashParams;
+    flashParams.reserve(12);
+    appendLE32(flashParams, info.size);
+    appendLE32(flashParams, info.sectorSize);
+    flashParams.push_back(0x00U);
+    flashParams.push_back(0x00U);
+    flashParams.push_back(info.sectorEraseCmd);
+    flashParams.push_back(0x00U);
+
+    // TLV 1: 5 serialized PartitionInfo structs (48 bytes each) + 256-byte partition_signature
+    std::vector<uint8_t> partBuf;
+    partBuf.reserve(5U * 48U + sizeof(kPartitionSignature));
+    for (const auto &p : kDefaultFlashLayout) {
+        std::vector<uint8_t> hdr;
+        hdr.reserve(12);
+        hdr.push_back(p.id);
+        hdr.push_back(p.type);
+        appendLE16(hdr, p.accessLvl);
+        appendLE32(hdr, p.offset);
+        appendLE32(hdr, p.size);
+
+        uint8_t digest[32] {};
+        CC_SHA256(hdr.data(), static_cast<CC_LONG>(hdr.size()), digest);
+
+        partBuf.insert(partBuf.end(), hdr.begin(), hdr.end());
+        partBuf.insert(partBuf.end(), 4U, 0x00U);
+        partBuf.insert(partBuf.end(), digest, digest + 32);
+    }
+    partBuf.insert(partBuf.end(), kPartitionSignature, kPartitionSignature + sizeof(kPartitionSignature));
+
+    // TLV 5: HS-signed client certificate (444 bytes)
+    std::vector<uint8_t> hsCert;
+    if (!tls_.buildHsSignedCert(xBE, yBE, hsCert, errorOut))
+        return false;
+
+    std::vector<uint8_t> cmd4f;
+    cmd4f.reserve(16 + flashParams.size() + partBuf.size() + hsCert.size() + sizeof(kCrtHardcoded));
+    cmd4f.push_back(0x4FU);
+    cmd4f.push_back(0x00U);
+    cmd4f.push_back(0x00U);
+    cmd4f.push_back(0x00U);
+    cmd4f.push_back(0x00U);
+    appendTlv(cmd4f, 0U, flashParams.data(), flashParams.size());
+    appendTlv(cmd4f, 1U, partBuf.data(), partBuf.size());
+    appendTlv(cmd4f, 5U, hsCert.data(), hsCert.size());
+    appendTlv(cmd4f, 3U, kCrtHardcoded, sizeof(kCrtHardcoded));
+
+    log("validity00ab: initFlashAndPair partitioning flash & requesting signed TLS cert (cmd 0x4F)");
+    if (!tls_.rawCmd(usb_, cmd4f.data(), cmd4f.size(), rsp, 15000, errorOut) ||
+        !checkStatus(rsp, "initFlash cmd 0x4F", errorOut)) {
+        return false;
+    }
+    if (rsp.size() < 6U) {
+        if (errorOut)
+            *errorOut = "initFlash cmd 0x4F response too short";
+        return false;
+    }
+    const uint32_t crtLen = readLE32(rsp.data() + 2);
+    if (crtLen == 0 || 6U + crtLen > rsp.size()) {
+        if (errorOut)
+            *errorOut = "initFlash cmd 0x4F returned invalid TLS certificate length";
+        return false;
+    }
+    tls_.setClientCert(rsp.data() + 6, crtLen);
+
+    if (!getRomInfo(romInfo_, errorOut))
+        return false;
+
+    log("validity00ab: initFlashAndPair requesting sensor ECDH keypair (cmd 0x50)");
+    const uint8_t cmd50 = 0x50U;
+    bool ok50 = tls_.rawCmd(usb_, &cmd50, 1, rsp, 15000, errorOut) &&
+                checkStatus(rsp, "initFlash cmd 0x50", errorOut);
+    (void)callCleanups(nullptr);
+    if (!ok50)
+        return false;
+
+    if (rsp.size() < 6U + 400U) {
+        if (errorOut)
+            *errorOut = "initFlash cmd 0x50 response too short";
+        return false;
+    }
+    const uint32_t bodyLen = readLE32(rsp.data() + 2);
+    if (rsp.size() - 2U != bodyLen || bodyLen < 4U + 400U) {
+        if (errorOut)
+            *errorOut = "initFlash cmd 0x50 length mismatch";
+        return false;
+    }
+    const size_t zeroEnd = rsp.size() - 400U;
+    for (size_t i = 6U; i < zeroEnd; i++) {
+        if (rsp[i] != 0x00U) {
+            if (errorOut)
+                *errorOut = "initFlash cmd 0x50 unexpected non-zero padding before ECDH blob";
+            return false;
+        }
+    }
+    std::vector<uint8_t> ecdhBlob(rsp.data() + zeroEnd, rsp.data() + rsp.size());
+    if (!tls_.loadEcdhBlob(ecdhBlob, errorOut))
+        return false;
+
+    std::vector<uint8_t> privBlob;
+    if (!tls_.encryptClientPrivateKey(xBE, yBE, dBE, privBlob, errorOut))
+        return false;
+    if (!tls_.loadPrivBlob(privBlob, errorOut))
+        return false;
+
+    log("validity00ab: initFlashAndPair opening newly paired TLS session");
+    if (!tls_.open(usb_, errorOut))
+        return false;
+
+    log("validity00ab: initFlashAndPair erasing partitions 1, 2, 5, 6, 4");
+    const uint8_t eraseOrder[5] = {1U, 2U, 5U, 6U, 4U};
+    for (uint8_t partId : eraseOrder) {
+        if (!eraseFlash(partId, errorOut))
+            return false;
+    }
+
+    std::vector<uint8_t> tlsFlash;
+    if (!tls_.makeTlsFlash(tlsFlash, errorOut))
+        return false;
+
+    log("validity00ab: initFlashAndPair writing TLS credentials to partition 1");
+    if (!writeFlashAll(1U, 0U, tlsFlash, errorOut))
+        return false;
+
+    log("validity00ab: initFlashAndPair complete; rebooting sensor");
+    (void)reboot(nullptr);
+    return true;
 }
 
 bool ValidityProto::glowStartScan(std::string *errorOut) {

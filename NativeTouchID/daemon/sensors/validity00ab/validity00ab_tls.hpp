@@ -55,6 +55,33 @@ public:
         return cmd(usb, payload.data(), payload.size(), responseOut, timeoutMs, errorOut);
     }
 
+    // Send a raw unencrypted command over USB Bulk OUT 0x01 / Bulk IN 0x81 (bypasses TLS).
+    bool rawCmd(NTIDUSBDevice &usb,
+                const uint8_t *payload,
+                size_t length,
+                std::vector<uint8_t> &responseOut,
+                uint32_t timeoutMs = 5000,
+                std::string *errorOut = nullptr);
+
+    // Pairing / flash-init helpers (used by factory-pair on blank or factory-reset sensors).
+    bool generateClientKeypair(uint8_t xBEOut[32],
+                               uint8_t yBEOut[32],
+                               uint8_t dBEOut[32],
+                               std::string *errorOut = nullptr) const;
+    bool buildHsSignedCert(const uint8_t xBE[32],
+                           const uint8_t yBE[32],
+                           std::vector<uint8_t> &certOut,
+                           std::string *errorOut = nullptr) const;
+    bool encryptClientPrivateKey(const uint8_t xBE[32],
+                                 const uint8_t yBE[32],
+                                 const uint8_t dBE[32],
+                                 std::vector<uint8_t> &privBlobOut,
+                                 std::string *errorOut = nullptr) const;
+    void setClientCert(const uint8_t *data, size_t len);
+    bool loadPrivBlob(const std::vector<uint8_t> &blob, std::string *errorOut = nullptr);
+    bool loadEcdhBlob(const std::vector<uint8_t> &blob, std::string *errorOut = nullptr);
+    bool makeTlsFlash(std::vector<uint8_t> &flashOut, std::string *errorOut = nullptr) const;
+
     bool isSecure() const { return secureRx_ && secureTx_; }
 
     static std::vector<uint8_t> prf(const uint8_t *secret,
@@ -117,6 +144,8 @@ private:
     uint8_t pskValKey_[32] {};
 
     std::vector<uint8_t> tlsCert_;
+    std::vector<uint8_t> privBlob_;
+    std::vector<uint8_t> ecdhBlob_;
     SecKeyRef privKey_ {nullptr};
     SecKeyRef ecdhPubKey_ {nullptr};
     std::vector<uint8_t> sessionPubUncompressed_; // 65 bytes: 0x04 || X || Y
