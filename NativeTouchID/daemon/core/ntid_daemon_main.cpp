@@ -215,6 +215,9 @@ struct NTIDDaemonController {
             rawResponder->handleSensorMatch(uid, uuid, std::move(blobCopy), opId);
         };
         cbs.onNoMatch = [rawResponder](uint64_t opId) { rawResponder->handleSensorNoMatch(opId); };
+        cbs.onStaleIdentity = [rawResponder](uint32_t uid, const uint8_t uuid[16]) {
+            rawResponder->handleSensorStaleIdentity(uid, uuid);
+        };
         cbs.onLog = [verbose = cfg.verbose](const std::string &msg) {
             if (verbose)
                 fprintf(stderr, "%s\n", msg.c_str());

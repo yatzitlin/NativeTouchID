@@ -72,6 +72,7 @@ struct NTIDSensorCallbacks {
     std::function<void(uint64_t opId, uint32_t uid, const uint8_t uuid[16], const std::vector<uint8_t> *updatedBlob)>
         onMatchResult;
     std::function<void(uint64_t opId)> onNoMatch;
+    std::function<void(uint32_t uid, const uint8_t uuid[16])> onStaleIdentity;
     std::function<void(const std::string &message)> onLog;
 };
 

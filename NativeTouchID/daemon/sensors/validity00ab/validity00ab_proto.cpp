@@ -1196,14 +1196,19 @@ MatchResult ValidityProto::matchFinger(uint16_t storageDbId,
         return res;
     }
 
-    // Known clean no-match packets on 0xd51 / 0x969
+    // Known clean no-match packets on 0xd51 / 0x969.
+    // Per Windows driver vfmAuth.c, error 0x0431 (mapped to 0xCA) closes the match session on-chip,
+    // so cmd 0x62 cleanup is skipped for kNoMatch3 to save a TLS round-trip.
     static const uint8_t kNoMatch1[5] = {0x04, 0x00, 0x01, 0x00, 0xDB};
     static const uint8_t kNoMatch2[5] = {0x05, 0x00, 0x01, 0x00, 0xDB};
     static const uint8_t kNoMatch3[5] = {0x05, 0x00, 0x31, 0x04, 0xDB};
+    if (pkt.size() == 5 && memcmp(pkt.data(), kNoMatch3, 5) == 0) {
+        res.noMatch = true;
+        return res;
+    }
     if (pkt.size() == 5 &&
         (memcmp(pkt.data(), kNoMatch1, 5) == 0 ||
-         memcmp(pkt.data(), kNoMatch2, 5) == 0 ||
-         memcmp(pkt.data(), kNoMatch3, 5) == 0)) {
+         memcmp(pkt.data(), kNoMatch2, 5) == 0)) {
         res.noMatch = true;
         cleanup();
         return res;

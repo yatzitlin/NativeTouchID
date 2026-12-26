@@ -13,9 +13,11 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdint.h>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../../transport/ntid_usb_iokit.hpp"
@@ -90,8 +92,12 @@ private:
                               std::string &productOut,
                               std::string &serialOut,
                               std::string &configPathOut,
-                              bool *allowWinHelloMatchOut = nullptr);
-    void checkGallerySyncLocked(const std::vector<NTIDIdentityBlob> &gallery);
+                              bool *allowWinHelloMatchOut = nullptr,
+                              bool *autoPruneStaleDbOut = nullptr);
+    bool collectLiveSlotsStrictLocked(uint16_t &storageDbIdOut,
+                                      std::set<std::pair<uint16_t, uint16_t>> &liveSlotsOut,
+                                      bool &storageMissingOut);
+    void checkGallerySyncLocked(std::vector<NTIDIdentityBlob> &gallery);
     static std::vector<uint8_t> encodeTemplateBlob(const TemplateMeta &meta);
     static bool decodeTemplateBlob(const std::vector<uint8_t> &blob, TemplateMeta &metaOut);
 
@@ -102,6 +108,7 @@ private:
     std::string hwSerial_;
     std::string calibFilePath_;
     bool allowWindowsHelloMatch_ {false};
+    bool autoPruneStaleDb_ {true};
     uint16_t storageDbId_ {0};
     uint16_t activeVendorID_ {0};
     uint16_t activeProductID_ {0};

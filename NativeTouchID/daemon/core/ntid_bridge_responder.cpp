@@ -1303,6 +1303,27 @@ void NTIDBridgeResponder::handleSensorNoMatch(uint64_t opId) {
     });
 }
 
+void NTIDBridgeResponder::onQueueSensorStaleIdentity(uint32_t uid, const uint8_t uuid[16]) {
+    if (stopped_ || !store_ || !uuid)
+        return;
+    if (store_->removeIdentity(uid, uuid, nullptr)) {
+        logInfo("pruned stale identity uid=%u uuid=%s (missing from sensor on-chip DB)",
+                uid, NTIDTemplateStore::uuidToString(uuid).c_str());
+        if (clientFd_ >= 0)
+            sendServiceStatus(BM_STATUS_REINIT_SENSOR, 1U, 0, nullptr, 0);
+    }
+}
+
+void NTIDBridgeResponder::handleSensorStaleIdentity(uint32_t uid, const uint8_t uuid[16]) {
+    if (!uuid)
+        return;
+    std::array<uint8_t, 16> uuidCopy {};
+    memcpy(uuidCopy.data(), uuid, 16);
+    dispatch_async(queue_, ^{
+        onQueueSensorStaleIdentity(uid, uuidCopy.data());
+    });
+}
+
 std::string NTIDBridgeResponder::handleControlCommand(const std::string &cmdLine) {
     std::vector<std::string> tokens;
     size_t i = 0;

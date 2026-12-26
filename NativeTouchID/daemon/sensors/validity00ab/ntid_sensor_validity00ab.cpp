@@ -140,7 +140,8 @@ bool NTIDValidity00abSensor::loadDmiConfig(const NTIDSensorInitOptions &options,
                                            std::string &productOut,
                                            std::string &serialOut,
                                            std::string &configPathOut,
-                                           bool *allowWinHelloMatchOut) {
+                                           bool *allowWinHelloMatchOut,
+                                           bool *autoPruneStaleDbOut) {
     configPathOut = options.driverOption("config_path");
     if (configPathOut.empty())
         configPathOut = kDefaultConfigPath;
@@ -148,8 +149,11 @@ bool NTIDValidity00abSensor::loadDmiConfig(const NTIDSensorInitOptions &options,
     productOut = options.driverOption("hw_product");
     serialOut = options.driverOption("hw_serial");
     std::string allowWinOpt = options.driverOption("allow_windows_hello_match");
+    std::string autoPruneOpt = options.driverOption("auto_prune_stale_db");
 
-    if (productOut.empty() || serialOut.empty() || (allowWinHelloMatchOut && allowWinOpt.empty())) {
+    if (productOut.empty() || serialOut.empty() ||
+        (allowWinHelloMatchOut && allowWinOpt.empty()) ||
+        (autoPruneStaleDbOut && autoPruneOpt.empty())) {
         std::ifstream f(configPathOut);
         if (f.is_open()) {
             std::string line;
@@ -168,6 +172,8 @@ bool NTIDValidity00abSensor::loadDmiConfig(const NTIDSensorInitOptions &options,
                     serialOut = val;
                 else if (key == "allow_windows_hello_match" && allowWinOpt.empty())
                     allowWinOpt = val;
+                else if (key == "auto_prune_stale_db" && autoPruneOpt.empty())
+                    autoPruneOpt = val;
             }
         }
     }
@@ -177,6 +183,13 @@ bool NTIDValidity00abSensor::loadDmiConfig(const NTIDSensorInitOptions &options,
             *allowWinHelloMatchOut = true;
         else
             *allowWinHelloMatchOut = false;
+    }
+
+    if (autoPruneStaleDbOut) {
+        if (autoPruneOpt == "0" || autoPruneOpt == "false" || autoPruneOpt == "no" || autoPruneOpt == "off")
+            *autoPruneStaleDbOut = false;
+        else
+            *autoPruneStaleDbOut = true;
     }
 
     return !productOut.empty() && !serialOut.empty();
@@ -305,9 +318,10 @@ bool NTIDValidity00abSensor::open(const NTIDSensorInitOptions &options,
     callbacks_ = callbacks;
 
     std::string configPath;
-    allowWindowsHelloMatch_ = true;
+    allowWindowsHelloMatch_ = false;
+    autoPruneStaleDb_ = true;
     staleDbCount_.store(0);
-    if (!loadDmiConfig(options, hwProduct_, hwSerial_, configPath, &allowWindowsHelloMatch_)) {
+    if (!loadDmiConfig(options, hwProduct_, hwSerial_, configPath, &allowWindowsHelloMatch_, &autoPruneStaleDb_)) {
         if (errorOut) {
             *errorOut = "Missing real host DMI product/serial for Validity TLS key derivation. "
                         "Create " + configPath + " containing:\n"
@@ -689,52 +703,107 @@ void NTIDValidity00abSensor::runEnrollLoop(uint64_t opId, uint32_t uid) {
         opMode_ = OpMode::Idle;
 }
 
-void NTIDValidity00abSensor::checkGallerySyncLocked(const std::vector<NTIDIdentityBlob> &gallery) {
+bool NTIDValidity00abSensor::collectLiveSlotsStrictLocked(
+    uint16_t &storageDbIdOut,
+    std::set<std::pair<uint16_t, uint16_t>> &liveSlotsOut,
+    bool &storageMissingOut) {
+    storageDbIdOut = 0;
+    liveSlotsOut.clear();
+    storageMissingOut = false;
+
+    if (!proto_ || !usb_.isOpen())
+        return false;
+
+    validity00ab::UserStorage stg;
+    bool found = false;
+    if (!proto_->getUserStorage("StgWindsor", stg, found, nullptr))
+        return false; // I/O or TLS error — abort strictly
+
+    if (!found) {
+        storageMissingOut = true;
+        return true;
+    }
+
+    storageDbIdOut = stg.dbid;
+    for (uint16_t userDbId : stg.userDbids) {
+        validity00ab::UserRecord usr;
+        if (!proto_->getUser(userDbId, usr, nullptr))
+            return false; // Partial read — abort strictly so we never prune on transient error
+        for (const auto &f : usr.fingers)
+            liveSlotsOut.insert({userDbId, f.subtype});
+    }
+    return true;
+}
+
+void NTIDValidity00abSensor::checkGallerySyncLocked(std::vector<NTIDIdentityBlob> &gallery) {
     if (gallery.empty() || !proto_ || !usb_.isOpen()) {
         staleDbCount_.store(0);
         return;
     }
 
-    validity00ab::UserStorage stg;
-    bool found = false;
-    if (!proto_->getUserStorage("StgWindsor", stg, found, nullptr))
+    uint16_t stgId1 = 0;
+    std::set<std::pair<uint16_t, uint16_t>> liveSlots1;
+    bool missingStg1 = false;
+    if (!collectLiveSlotsStrictLocked(stgId1, liveSlots1, missingStg1))
         return;
 
-    if (!found) {
-        storageDbId_ = 0;
-        staleDbCount_.store(static_cast<uint32_t>(gallery.size()));
-        log("validity00ab: WARNING on-chip StgWindsor missing while macOS has " +
-            std::to_string(gallery.size()) +
-            " enrolled finger(s) — sensor DB may have been reset; re-enroll in System Settings or run 'sudo ntidctl clear'");
-        return;
-    }
+    storageDbId_ = missingStg1 ? 0U : stgId1;
 
-    storageDbId_ = stg.dbid;
-
-    std::set<std::pair<uint16_t, uint16_t>> liveSlots;
-    for (uint16_t userDbId : stg.userDbids) {
-        validity00ab::UserRecord usr;
-        if (!proto_->getUser(userDbId, usr, nullptr))
-            continue;
-        for (const auto &f : usr.fingers)
-            liveSlots.insert({userDbId, f.subtype});
-    }
-
-    uint32_t missing = 0;
-    for (const auto &entry : gallery) {
+    std::vector<size_t> missingIdx1;
+    for (size_t i = 0; i < gallery.size(); ++i) {
         TemplateMeta meta {};
-        if (decodeTemplateBlob(entry.data, meta) &&
-            liveSlots.find({meta.userDbId, meta.subtype}) == liveSlots.end()) {
-            missing++;
+        if (!decodeTemplateBlob(gallery[i].data, meta))
+            continue;
+        if (missingStg1 || liveSlots1.find({meta.userDbId, meta.subtype}) == liveSlots1.end())
+            missingIdx1.push_back(i);
+    }
+
+    if (missingIdx1.empty()) {
+        staleDbCount_.store(0);
+        return;
+    }
+
+    // Strict 2-pass confirmation before pruning any stale identity.
+    if (autoPruneStaleDb_ && callbacks_.onStaleIdentity) {
+        usleep(150000U);
+        uint16_t stgId2 = 0;
+        std::set<std::pair<uint16_t, uint16_t>> liveSlots2;
+        bool missingStg2 = false;
+        if (collectLiveSlotsStrictLocked(stgId2, liveSlots2, missingStg2)) {
+            storageDbId_ = missingStg2 ? 0U : stgId2;
+            std::set<size_t> confirmedStale;
+            for (size_t idx : missingIdx1) {
+                TemplateMeta meta {};
+                if (!decodeTemplateBlob(gallery[idx].data, meta))
+                    continue;
+                if (missingStg2 || liveSlots2.find({meta.userDbId, meta.subtype}) == liveSlots2.end())
+                    confirmedStale.insert(idx);
+            }
+
+            if (!confirmedStale.empty()) {
+                std::vector<NTIDIdentityBlob> remaining;
+                remaining.reserve(gallery.size() - confirmedStale.size());
+                for (size_t i = 0; i < gallery.size(); ++i) {
+                    if (confirmedStale.count(i) > 0) {
+                        callbacks_.onStaleIdentity(gallery[i].uid, gallery[i].uuid);
+                    } else {
+                        remaining.push_back(gallery[i]);
+                    }
+                }
+                log("validity00ab: auto-pruned " + std::to_string(confirmedStale.size()) +
+                    " stale macOS finger(s) confirmed missing from on-chip DB across 2 strict passes");
+                gallery = std::move(remaining);
+                staleDbCount_.store(0);
+                return;
+            }
         }
     }
 
-    staleDbCount_.store(missing);
-    if (missing > 0) {
-        log("validity00ab: WARNING " + std::to_string(missing) + " of " + std::to_string(gallery.size()) +
-            " macOS enrolled finger(s) missing from on-chip DB (chip DB may have been reset from Windows); "
-            "re-enroll in System Settings or run 'sudo ntidctl clear'");
-    }
+    staleDbCount_.store(static_cast<uint32_t>(missingIdx1.size()));
+    log("validity00ab: WARNING " + std::to_string(missingIdx1.size()) + " of " +
+        std::to_string(gallery.size()) +
+        " macOS enrolled finger(s) missing from on-chip DB (chip DB may have been reset from Windows); "
+        "re-enroll in System Settings or run 'sudo ntidctl clear'");
 }
 
 void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
@@ -748,37 +817,52 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
         return;
     }
 
-    checkGallerySyncLocked(gallery);
+    std::vector<NTIDIdentityBlob> activeGallery = gallery;
+    checkGallerySyncLocked(activeGallery);
+    if (activeGallery.empty()) {
+        std::lock_guard<std::mutex> lk(opMutex_);
+        if (activeOpId_ == opId)
+            opMode_ = OpMode::Idle;
+        return;
+    }
 
-    // Determine whether all enrolled macOS identities in this gallery belong to a single UID
-    // and a single on-chip userDbId so we can scope 0x5E matching strictly to that user.
-    bool singleMacUid = !gallery.empty();
-    const uint32_t galleryUid = gallery.empty() ? 0U : gallery.front().uid;
-    uint16_t scopedUserDbId = 0;
-    bool singleChipUser = !gallery.empty();
-    for (size_t i = 0; i < gallery.size(); i++) {
-        if (gallery[i].uid != galleryUid)
+    // Collect distinct on-chip macOS userDbIds so 0x5E matching stays strictly scoped to macOS users
+    // even on multi-account macOS systems (Windows Hello users are never matched unless explicitly enabled).
+    bool singleMacUid = !activeGallery.empty();
+    const uint32_t galleryUid = activeGallery.front().uid;
+    std::vector<uint16_t> scopedUserIds;
+    bool allHaveChipUser = true;
+    for (size_t i = 0; i < activeGallery.size(); i++) {
+        if (activeGallery[i].uid != galleryUid)
             singleMacUid = false;
         TemplateMeta meta {};
-        if (!decodeTemplateBlob(gallery[i].data, meta) || meta.userDbId == 0) {
-            singleChipUser = false;
-        } else if (scopedUserDbId == 0) {
-            scopedUserDbId = meta.userDbId;
-        } else if (meta.userDbId != scopedUserDbId) {
-            singleChipUser = false;
+        if (!decodeTemplateBlob(activeGallery[i].data, meta) || meta.userDbId == 0) {
+            allHaveChipUser = false;
+        } else {
+            bool seen = false;
+            for (uint16_t u : scopedUserIds) {
+                if (u == meta.userDbId) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen)
+                scopedUserIds.push_back(meta.userDbId);
         }
     }
 
     const uint16_t matchStorageId = storageDbId_;
-    const uint16_t matchUserId = (!allowWindowsHelloMatch_ && singleChipUser && matchStorageId != 0)
-                                     ? scopedUserDbId
-                                     : 0U;
-    if (matchUserId != 0) {
-        char scopeMsg[128];
-        snprintf(scopeMsg, sizeof(scopeMsg),
-                 "validity00ab: scoped on-chip match active (storage=%u user=%u)",
-                 matchStorageId, matchUserId);
-        log(scopeMsg);
+    const bool useScopedUsers = (!allowWindowsHelloMatch_ && allHaveChipUser &&
+                                 matchStorageId != 0 && !scopedUserIds.empty());
+    if (useScopedUsers) {
+        std::string uidsStr;
+        for (size_t i = 0; i < scopedUserIds.size(); ++i) {
+            if (i > 0)
+                uidsStr += ",";
+            uidsStr += std::to_string(scopedUserIds[i]);
+        }
+        log("validity00ab: scoped on-chip match active (storage=" + std::to_string(matchStorageId) +
+            " user=" + uidsStr + ")");
     }
 
     while (!cancelRequested_.load() && !stopWorker_.load()) {
@@ -810,7 +894,16 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
         if (callbacks_.onFingerUp)
             callbacks_.onFingerUp();
 
-        auto m = proto_->matchFinger(matchStorageId, matchUserId);
+        validity00ab::MatchResult m {};
+        if (useScopedUsers) {
+            for (uint16_t targetUserDbId : scopedUserIds) {
+                m = proto_->matchFinger(matchStorageId, targetUserDbId);
+                if (m.matched || m.cancelled || (!m.noMatch && !m.error.empty()))
+                    break;
+            }
+        } else {
+            m = proto_->matchFinger(matchStorageId, 0U);
+        }
         (void)proto_->glowEndScan(nullptr);
 
         if (m.cancelled)
@@ -818,7 +911,7 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
 
         if (m.matched) {
             const NTIDIdentityBlob *matchedEntry = nullptr;
-            for (const auto &entry : gallery) {
+            for (const auto &entry : activeGallery) {
                 TemplateMeta meta {};
                 if (decodeTemplateBlob(entry.data, meta) &&
                     meta.userDbId == m.userId && meta.subtype == m.subtype) {
@@ -842,8 +935,8 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
                 validity00ab::UserRecord chipUser;
                 bool gotUser = proto_->getUser(static_cast<uint16_t>(m.userId), chipUser, nullptr);
                 bool isOtherMacUser = gotUser && validity00ab::ValidityProto::isMacOsIdentityBytes(chipUser.identityBytes);
-                if (!isOtherMacUser && allowWindowsHelloMatch_ && singleMacUid) {
-                    matchedEntry = &gallery.front();
+                if (!isOtherMacUser && allowWindowsHelloMatch_ && singleMacUid && !activeGallery.empty()) {
+                    matchedEntry = &activeGallery.front();
                     char msg[160];
                     snprintf(msg, sizeof(msg),
                              "validity00ab: matched Windows Hello on-chip user=%u subtype=0x%02x -> mapped to macOS uid=%u",
@@ -935,9 +1028,9 @@ bool NTIDValidity00abSensor::handleControlCommand(const std::string &cmd,
 
         char hdr[256];
         snprintf(hdr, sizeof(hdr),
-                 "chip_db total=%u used=%u free=%u records=%u allow_windows_hello_match=%d stale_db=%u\n",
+                 "chip_db total=%u used=%u free=%u records=%u allow_windows_hello_match=%d auto_prune_stale_db=%d stale_db=%u\n",
                  info.total, info.used, info.free, info.records,
-                 allowWindowsHelloMatch_ ? 1 : 0, staleDbCount_.load());
+                 allowWindowsHelloMatch_ ? 1 : 0, autoPruneStaleDb_ ? 1 : 0, staleDbCount_.load());
         replyOut = hdr;
 
         validity00ab::UserStorage stg;
@@ -1002,6 +1095,52 @@ bool NTIDValidity00abSensor::handleControlCommand(const std::string &cmd,
         }
         log("validity00ab: manually deleted on-chip record " + std::to_string(dbid));
         replyOut = "ok: deleted on-chip record " + std::to_string(dbid) + "\n";
+        return true;
+    }
+
+    if (cmd == "db-reset") {
+        if (arg != "--confirm") {
+            replyOut = "WARNING: db-reset deletes ALL fingerprints in StgWindsor (including Windows Hello) "
+                       "while keeping TLS pairing intact.\n"
+                       "Run 'sudo ntidctl db-reset --confirm' to proceed.\n";
+            return true;
+        }
+        cancelOperation(0);
+        std::lock_guard<std::mutex> hwLock(hwMutex_);
+        if (!proto_ || !usb_.isOpen()) {
+            replyOut = "error: validity00ab sensor is not open\n";
+            return true;
+        }
+        std::string err;
+        validity00ab::UserStorage stg;
+        bool found = false;
+        if (!proto_->getUserStorage("StgWindsor", stg, found, &err)) {
+            replyOut = "error: getUserStorage failed: " + err + "\n";
+            return true;
+        }
+        if (!found) {
+            replyOut = "ok: StgWindsor already empty (nothing to delete)\n";
+            return true;
+        }
+        uint32_t deletedFingers = 0;
+        uint32_t deletedUsers = 0;
+        for (uint16_t userDbId : stg.userDbids) {
+            validity00ab::UserRecord usr;
+            if (proto_->getUser(userDbId, usr, nullptr)) {
+                for (const auto &f : usr.fingers) {
+                    if (proto_->delRecord(f.dbid, nullptr))
+                        deletedFingers++;
+                }
+            }
+            if (proto_->delRecord(userDbId, nullptr))
+                deletedUsers++;
+        }
+        staleDbCount_.store(0);
+        log("validity00ab: db-reset removed " + std::to_string(deletedUsers) + " user(s) and " +
+            std::to_string(deletedFingers) + " finger(s) from StgWindsor (TLS pairing preserved)");
+        replyOut = "ok: deleted " + std::to_string(deletedUsers) + " user(s) and " +
+                   std::to_string(deletedFingers) + " finger(s) from StgWindsor (TLS pairing preserved); "
+                   "run 'sudo ntidctl clear' to clear macOS store if needed\n";
         return true;
     }
 

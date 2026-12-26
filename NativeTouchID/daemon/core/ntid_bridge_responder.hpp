@@ -48,6 +48,7 @@ public:
     void handleSensorEnrollFailed(std::string reason, uint64_t opId);
     void handleSensorMatch(uint32_t uid, const uint8_t uuid[16], std::vector<uint8_t> updatedBlob, uint64_t opId);
     void handleSensorNoMatch(uint64_t opId);
+    void handleSensorStaleIdentity(uint32_t uid, const uint8_t uuid[16]);
 
 private:
     enum class ActiveBioOp : uint32_t { None = 0, Enroll = 1, Match = 2, PresenceDetect = 3 };
@@ -87,6 +88,7 @@ private:
                             const std::vector<uint8_t> &updatedBlob,
                             uint64_t opId);
     void onQueueSensorNoMatch(uint64_t opId);
+    void onQueueSensorStaleIdentity(uint32_t uid, const uint8_t uuid[16]);
 
     std::string handleControlCommand(const std::string &cmdLine);
 
