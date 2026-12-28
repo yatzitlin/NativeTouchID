@@ -42,6 +42,7 @@ static constexpr int kStartupMaxAttempts = 10;
 static constexpr useconds_t kStartupRetryDelayUs = 200000U;
 static constexpr int kSensorOpenMaxAttempts = 3;
 static constexpr useconds_t kSensorOpenRetryDelayUs = 300000U;
+static constexpr int64_t kDetachGraceDelayNs = 5LL * NSEC_PER_SEC;
 
 static int runIfconfig(char *const argv[]) {
     pid_t pid = -1;
@@ -130,6 +131,8 @@ struct NTIDDaemonController {
     bool sessionActive {false};
     std::string activeDriverID;
     uint64_t activeEntryID {0};
+    bool pendingDetach {false};
+    uint64_t detachGeneration {0};
     std::unique_ptr<INTIDSensorDriver> sensor;
     std::unique_ptr<NTIDBridgeResponder> responder;
     NTIDPowerMonitor powerMonitor;
@@ -138,6 +141,8 @@ struct NTIDDaemonController {
     bool bridgePublished {false};
 
     void deactivateSession() {
+        pendingDetach = false;
+        ++detachGeneration;
         if (bridgePublished)
             postEOSDeviceConnected(false);
 
@@ -336,8 +341,23 @@ struct NTIDDaemonController {
                 matched.push_back({entryID, pid});
         }
         for (const auto &item : matched) {
-            if (sessionActive || shutdownRequested.load())
+            if (shutdownRequested.load())
                 break;
+            if (sessionActive) {
+                if (pendingDetach && driverID == activeDriverID) {
+                    activeEntryID = item.first;
+                    pendingDetach = false;
+                    ++detachGeneration;
+                    if (cfg.verbose)
+                        fprintf(stderr,
+                                "[ntid] sensor '%s' reattached (entry=0x%llx); resuming active session\n",
+                                activeDriverID.c_str(),
+                                static_cast<unsigned long long>(item.first));
+                    if (sensor)
+                        sensor->handleWake();
+                }
+                break;
+            }
             (void)activateSession(driverID, vendorID, item.second, item.first);
         }
     }
@@ -352,11 +372,30 @@ struct NTIDDaemonController {
             if (sessionActive && entryID != 0 && entryID == activeEntryID)
                 detachedActive = true;
         }
-        if (detachedActive) {
+        if (detachedActive && !shutdownRequested.load()) {
+            // Internal USB sensors commonly re-enumerate on wake from S3 sleep.
+            // Hold the EOS bridge and biometrickitd TCP session alive for a short grace window
+            // so biometrickitd does not enter its ~25s reconnect backoff.
+            activeEntryID = 0;
+            pendingDetach = true;
+            const uint64_t gen = ++detachGeneration;
             if (cfg.verbose)
-                fprintf(stderr, "[ntid] sensor '%s' detached; entering standby\n", activeDriverID.c_str());
-            deactivateSession();
-            scanExistingSensors();
+                fprintf(stderr,
+                        "[ntid] sensor '%s' detached; holding EOS bridge during re-enumeration grace window\n",
+                        activeDriverID.c_str());
+            if (sensor)
+                sensor->prepareForSleep();
+
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kDetachGraceDelayNs), lifecycleQueue, ^{
+                if (shutdownRequested.load() || !sessionActive || !pendingDetach || detachGeneration != gen)
+                    return;
+                if (cfg.verbose)
+                    fprintf(stderr,
+                            "[ntid] sensor '%s' did not reattach; entering standby\n",
+                            activeDriverID.c_str());
+                deactivateSession();
+                scanExistingSensors();
+            });
         }
     }
 

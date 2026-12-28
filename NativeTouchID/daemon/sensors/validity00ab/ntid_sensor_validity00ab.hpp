@@ -85,6 +85,8 @@ private:
     };
 
     bool openHardwareSession(std::string *errorOut);
+    bool openHardwareSessionLocked(std::string *errorOut);
+    bool ensureHardwareSessionLocked(int maxAttempts, uint32_t delayUs, std::string *errorOut);
     void closeHardwareSession(bool sendReboot);
     void workerMain();
     void runEnrollLoop(uint64_t opId, uint32_t uid);

@@ -270,6 +270,25 @@ bool NTIDValidity00abSensor::decodeTemplateBlob(const std::vector<uint8_t> &blob
 
 bool NTIDValidity00abSensor::openHardwareSession(std::string *errorOut) {
     std::lock_guard<std::mutex> lock(hwMutex_);
+    return openHardwareSessionLocked(errorOut);
+}
+
+bool NTIDValidity00abSensor::ensureHardwareSessionLocked(int maxAttempts, uint32_t delayUs, std::string *errorOut) {
+    if (proto_ && usb_.isOpen())
+        return true;
+    std::string lastErr;
+    for (int attempt = 0; attempt < maxAttempts && !stopWorker_.load(); attempt++) {
+        if (openHardwareSessionLocked(&lastErr))
+            return true;
+        if (attempt + 1 < maxAttempts && !stopWorker_.load())
+            usleep(delayUs);
+    }
+    if (errorOut)
+        *errorOut = lastErr;
+    return false;
+}
+
+bool NTIDValidity00abSensor::openHardwareSessionLocked(std::string *errorOut) {
     tls_.reset();
     usb_.close();
 
@@ -556,20 +575,51 @@ void NTIDValidity00abSensor::onAllIdentitiesCleared() {
 
 void NTIDValidity00abSensor::prepareForSleep() {
     log("validity00ab: preparing for sleep");
-    sleeping_.store(true);
-    cancelOperation(0);
+    // Preserve active opMode_/activeOpId_ so an already-armed lock-screen match
+    // resumes automatically once handleWake() re-opens the USB + TLS session.
+    {
+        std::lock_guard<std::mutex> lk(opMutex_);
+        sleeping_.store(true);
+        cancelRequested_.store(true);
+    }
+    usb_.abortTransfers();
+    opCv_.notify_all();
     closeHardwareSession(true);
 }
 
 void NTIDValidity00abSensor::handleWake() {
-    if (!sleeping_.exchange(false))
-        return;
+    {
+        std::lock_guard<std::mutex> lock(hwMutex_);
+        if (!sleeping_.load() && proto_ && usb_.isOpen()) {
+            opCv_.notify_all();
+            return;
+        }
+    }
+
     log("validity00ab: waking sensor after sleep");
-    // Give macOS USB stack a brief moment to re-enumerate the internal USB port.
-    usleep(500000U);
+    sleeping_.store(true);
+    // Brief initial settle before polling for the internal USB port to finish re-enumeration.
+    usleep(250000U);
     std::string err;
-    if (!openHardwareSession(&err))
-        log("validity00ab: wake re-init failed: " + err);
+    bool ok = false;
+    for (int attempt = 0; attempt < 12 && !stopWorker_.load(); attempt++) {
+        if (openHardwareSession(&err)) {
+            ok = true;
+            break;
+        }
+        if (attempt + 1 < 12 && !stopWorker_.load())
+            usleep(300000U);
+    }
+    if (!ok)
+        log("validity00ab: wake re-init failed after retries: " + err);
+
+    {
+        std::lock_guard<std::mutex> lk(opMutex_);
+        sleeping_.store(false);
+        if (opMode_ != OpMode::Idle)
+            cancelRequested_.store(false);
+    }
+    opCv_.notify_all();
 }
 
 void NTIDValidity00abSensor::workerMain() {
@@ -582,7 +632,9 @@ void NTIDValidity00abSensor::workerMain() {
 
         {
             std::unique_lock<std::mutex> lk(opMutex_);
-            opCv_.wait(lk, [this]() { return stopWorker_.load() || opMode_ != OpMode::Idle; });
+            opCv_.wait(lk, [this]() {
+                return stopWorker_.load() || (!sleeping_.load() && opMode_ != OpMode::Idle);
+            });
             if (stopWorker_.load())
                 break;
             mode = opMode_;
@@ -591,11 +643,6 @@ void NTIDValidity00abSensor::workerMain() {
             gallery = matchGallery_;
             extendEnroll = matchExtendEnroll_;
             cancelRequested_.store(false);
-        }
-
-        if (sleeping_.load()) {
-            usleep(100000U);
-            continue;
         }
 
         if (mode == OpMode::Enroll)
@@ -609,9 +656,10 @@ void NTIDValidity00abSensor::workerMain() {
 
 void NTIDValidity00abSensor::runEnrollLoop(uint64_t opId, uint32_t uid) {
     std::lock_guard<std::mutex> hwLock(hwMutex_);
-    if (!proto_ || !usb_.isOpen()) {
+    std::string initErr;
+    if (!ensureHardwareSessionLocked(3, 300000U, &initErr)) {
         if (callbacks_.onEnrollFailed)
-            callbacks_.onEnrollFailed(opId, "Validity sensor is not open");
+            callbacks_.onEnrollFailed(opId, initErr.empty() ? "Validity sensor is not open" : initErr);
         std::lock_guard<std::mutex> lk(opMutex_);
         if (activeOpId_ == opId)
             opMode_ = OpMode::Idle;
@@ -860,9 +908,11 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
                                           const std::vector<NTIDIdentityBlob> &gallery,
                                           bool extendEnroll) {
     std::lock_guard<std::mutex> hwLock(hwMutex_);
-    if (!proto_ || !usb_.isOpen()) {
+    std::string initErr;
+    if (!ensureHardwareSessionLocked(5, 300000U, &initErr)) {
+        log("validity00ab: match lazy re-init failed: " + initErr);
         std::lock_guard<std::mutex> lk(opMutex_);
-        if (activeOpId_ == opId)
+        if (!sleeping_.load() && activeOpId_ == opId)
             opMode_ = OpMode::Idle;
         return;
     }
@@ -933,6 +983,8 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
         }
         if (!cap.ok) {
             (void)proto_->glowEndScan(nullptr);
+            if (sleeping_.load() || cancelRequested_.load() || stopWorker_.load())
+                break;
             if (callbacks_.onFingerUp)
                 callbacks_.onFingerUp();
             if (callbacks_.onCaptureFeedback)
@@ -1037,7 +1089,7 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
 void NTIDValidity00abSensor::runPresenceLoop(uint64_t opId) {
     (void)opId;
     std::lock_guard<std::mutex> hwLock(hwMutex_);
-    if (!proto_ || !usb_.isOpen())
+    if (!ensureHardwareSessionLocked(3, 300000U, nullptr))
         return;
 
     while (!cancelRequested_.load() && !stopWorker_.load()) {
