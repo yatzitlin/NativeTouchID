@@ -146,7 +146,10 @@ public:
     bool initFlashAndPair(std::string *errorOut = nullptr);
 
     // Post-TLS sensor initialization, geometry resolution, factory bits, and calibration.
-    bool openSensor(const std::string &calibFilePath, std::string *errorOut = nullptr);
+    bool openSensor(const std::string &calibFilePath,
+                    std::string *errorOut = nullptr,
+                    bool skipCleanSlateVerify = false,
+                    bool skipEnsureStorage = false);
 
     // Cleanly reboot the sensor (cmd 0x05 0x02 0x00) to avoid leaking TLS sessions.
     bool reboot(std::string *errorOut = nullptr);
@@ -217,7 +220,7 @@ private:
     // Calibration & cmd 0x02 builder
     bool checkCleanSlate(std::string *errorOut = nullptr);
     bool persistCleanSlate(const std::vector<uint8_t> &cleanSlate, std::string *errorOut = nullptr);
-    bool calibrate(const std::string &calibFilePath, std::string *errorOut = nullptr);
+    bool calibrate(const std::string &calibFilePath, bool skipCleanSlateVerify, std::string *errorOut = nullptr);
     bool readCalibEndpoint(std::vector<uint8_t> &rawOut, std::string *errorOut = nullptr);
     std::vector<uint8_t> averageCalibFrames(const std::vector<uint8_t> &raw) const;
     void processCalibrationResults(const std::vector<uint8_t> &cooked);
@@ -246,6 +249,8 @@ private:
     uint16_t bytesPerLine_ {0x78};
     std::vector<uint8_t> factoryCalibValues_;
     std::vector<uint8_t> calibData_;
+    std::vector<uint8_t> cachedCmd02Identify_;
+    std::vector<uint8_t> cachedCmd02Enroll_;
 };
 
 } // namespace validity00ab

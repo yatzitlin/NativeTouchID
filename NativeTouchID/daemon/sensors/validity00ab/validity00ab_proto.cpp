@@ -877,7 +877,7 @@ bool ValidityProto::persistCleanSlate(const std::vector<uint8_t> &cleanSlate, st
     return writeFlashAll(6, 0, cleanSlate, errorOut);
 }
 
-bool ValidityProto::calibrate(const std::string &calibFilePath, std::string *errorOut) {
+bool ValidityProto::calibrate(const std::string &calibFilePath, bool skipCleanSlateVerify, std::string *errorOut) {
     if (!calibFilePath.empty()) {
         int fd = ::open(calibFilePath.c_str(), O_RDONLY);
         if (fd >= 0) {
@@ -893,6 +893,11 @@ bool ValidityProto::calibrate(const std::string &calibFilePath, std::string *err
     }
 
     if (!calibData_.empty()) {
+        if (skipCleanSlateVerify) {
+            log("validity00ab: loaded cached calibration data (" + std::to_string(calibData_.size()) +
+                " bytes, clean-slate verified)");
+            return true;
+        }
         std::string ignoreErr;
         if (checkCleanSlate(&ignoreErr)) {
             log("validity00ab: loaded cached calibration data (" + std::to_string(calibData_.size()) + " bytes)");
@@ -961,7 +966,13 @@ bool ValidityProto::calibrate(const std::string &calibFilePath, std::string *err
     return true;
 }
 
-bool ValidityProto::openSensor(const std::string &calibFilePath, std::string *errorOut) {
+bool ValidityProto::openSensor(const std::string &calibFilePath,
+                               std::string *errorOut,
+                               bool skipCleanSlateVerify,
+                               bool skipEnsureStorage) {
+    cachedCmd02Identify_.clear();
+    cachedCmd02Enroll_.clear();
+
     if (!identifySensor(devInfo_, errorOut))
         return false;
 
@@ -1001,12 +1012,17 @@ bool ValidityProto::openSensor(const std::string &calibFilePath, std::string *er
     if (!getFactoryBits(0x0E00U, factoryCalibValues_, errorOut))
         return false;
 
-    if (!calibrate(calibFilePath, errorOut))
+    if (!calibrate(calibFilePath, skipCleanSlateVerify, errorOut))
         return false;
 
-    uint16_t stgId = 0;
-    if (!ensureUserStorage(stgId, errorOut))
-        return false;
+    cachedCmd02Identify_ = buildCmd02(CaptureMode::Identify);
+    cachedCmd02Enroll_ = buildCmd02(CaptureMode::Enroll);
+
+    if (!skipEnsureStorage) {
+        uint16_t stgId = 0;
+        if (!ensureUserStorage(stgId, errorOut))
+            return false;
+    }
 
     return true;
 }
@@ -1128,6 +1144,15 @@ bool ValidityProto::initFlashAndPair(std::string *errorOut) {
     }
 
     uint8_t xBE[32] {}, yBE[32] {}, dBE[32] {};
+    struct ScopedZero {
+        uint8_t *ptr;
+        size_t len;
+        ~ScopedZero() {
+            volatile uint8_t *p = ptr;
+            for (size_t i = 0; i < len; ++i)
+                p[i] = 0;
+        }
+    } dScrub {dBE, sizeof(dBE)};
     if (!tls_.generateClientKeypair(xBE, yBE, dBE, errorOut))
         return false;
 
@@ -1287,9 +1312,18 @@ CaptureResult ValidityProto::capture(CaptureMode mode, FingerEventFn onFingerDow
         (void)tls_.cmd(usb_, cmd04, 1, ignore, 2000, nullptr);
     };
 
-    std::vector<uint8_t> cmd02 = buildCmd02(mode);
+    std::vector<uint8_t> fallbackCmd02;
+    const std::vector<uint8_t> *cmd02Ptr = nullptr;
+    if (mode == CaptureMode::Identify && !cachedCmd02Identify_.empty()) {
+        cmd02Ptr = &cachedCmd02Identify_;
+    } else if (mode == CaptureMode::Enroll && !cachedCmd02Enroll_.empty()) {
+        cmd02Ptr = &cachedCmd02Enroll_;
+    } else {
+        fallbackCmd02 = buildCmd02(mode);
+        cmd02Ptr = &fallbackCmd02;
+    }
     std::vector<uint8_t> rsp;
-    if (!tls_.cmd(usb_, cmd02, rsp, 5000, &res.error) || !checkStatus(rsp, "capture cmd02", &res.error)) {
+    if (!tls_.cmd(usb_, *cmd02Ptr, rsp, 5000, &res.error) || !checkStatus(rsp, "capture cmd02", &res.error)) {
         stopCapture();
         return res;
     }
@@ -1321,6 +1355,8 @@ CaptureResult ValidityProto::capture(CaptureMode mode, FingerEventFn onFingerDow
             break;
         }
         if (pkt[0] == 0x03U && (devInfo_.realType == 0x0D51U || devInfo_.realType == 0x0969U || devInfo_.realType == 0x0070U)) {
+            if (onFingerDown)
+                onFingerDown();
             savedPkt = pkt;
             break;
         }

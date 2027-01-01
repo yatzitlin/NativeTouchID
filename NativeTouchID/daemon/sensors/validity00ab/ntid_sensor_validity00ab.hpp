@@ -88,6 +88,7 @@ private:
     bool openHardwareSessionLocked(std::string *errorOut);
     bool ensureHardwareSessionLocked(int maxAttempts, uint32_t delayUs, std::string *errorOut);
     void closeHardwareSession(bool sendReboot);
+    bool waitInterruptibleMs(uint32_t ms);
     void workerMain();
     void runEnrollLoop(uint64_t opId, uint32_t uid);
     void runMatchLoop(uint64_t opId, const std::vector<NTIDIdentityBlob> &gallery, bool extendEnroll);
@@ -116,6 +117,10 @@ private:
     bool allowWindowsHelloMatch_ {false};
     bool autoPruneStaleDb_ {true};
     uint16_t storageDbId_ {0};
+    bool gallerySyncValid_ {false};
+    bool cleanSlateVerified_ {false};
+    size_t lastSyncedGallerySize_ {0};
+    std::vector<uint8_t> cachedTlsFlash_;
     uint16_t activeVendorID_ {0};
     uint16_t activeProductID_ {0};
     std::string serialStr_;

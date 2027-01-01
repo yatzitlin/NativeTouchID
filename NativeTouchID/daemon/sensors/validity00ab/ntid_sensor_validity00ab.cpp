@@ -13,6 +13,7 @@
 #include <set>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
@@ -291,6 +292,7 @@ bool NTIDValidity00abSensor::ensureHardwareSessionLocked(int maxAttempts, uint32
 bool NTIDValidity00abSensor::openHardwareSessionLocked(std::string *errorOut) {
     tls_.reset();
     usb_.close();
+    gallerySyncValid_ = false;
 
     uint16_t vid = initOptions_.matchedVendorID;
     uint16_t pid = initOptions_.matchedProductID;
@@ -326,32 +328,42 @@ bool NTIDValidity00abSensor::openHardwareSessionLocked(std::string *errorOut) {
         return false;
     }
 
-    std::vector<uint8_t> tlsFlash;
-    if (!proto_->readTlsFlash(tlsFlash, errorOut)) {
-        usb_.close();
-        proto_.reset();
-        return false;
+    const bool usedCachedFlash = !cachedTlsFlash_.empty();
+    if (!usedCachedFlash) {
+        if (!proto_->readTlsFlash(cachedTlsFlash_, errorOut)) {
+            cachedTlsFlash_.clear();
+            usb_.close();
+            proto_.reset();
+            return false;
+        }
     }
 
     tls_.setHwKey(hwProduct_, hwSerial_);
-    if (!tls_.parseTlsFlash(tlsFlash, errorOut)) {
+    if (!tls_.parseTlsFlash(cachedTlsFlash_, errorOut)) {
+        cachedTlsFlash_.clear();
         usb_.close();
         proto_.reset();
         return false;
     }
 
     if (!tls_.open(usb_, errorOut)) {
+        if (usedCachedFlash)
+            cachedTlsFlash_.clear();
         usb_.close();
         proto_.reset();
         return false;
     }
 
-    if (!proto_->openSensor(calibFilePath_, errorOut)) {
+    const bool skipCleanSlate = cleanSlateVerified_;
+    const bool skipEnsureStorage = (storageDbId_ != 0);
+    if (!proto_->openSensor(calibFilePath_, errorOut, skipCleanSlate, skipEnsureStorage)) {
+        cleanSlateVerified_ = false;
         (void)proto_->reboot(nullptr);
         usb_.close();
         proto_.reset();
         return false;
     }
+    cleanSlateVerified_ = true;
 
     const auto &di = proto_->deviceInfo();
     const auto &ri = proto_->romInfo();
@@ -376,6 +388,14 @@ void NTIDValidity00abSensor::closeHardwareSession(bool sendReboot) {
     proto_.reset();
     tls_.reset();
     usb_.close();
+    gallerySyncValid_ = false;
+}
+
+bool NTIDValidity00abSensor::waitInterruptibleMs(uint32_t ms) {
+    std::unique_lock<std::mutex> lk(opMutex_);
+    return !opCv_.wait_for(lk, std::chrono::milliseconds(ms), [this]() {
+        return cancelRequested_.load() || stopWorker_.load() || sleeping_.load();
+    });
 }
 
 bool NTIDValidity00abSensor::open(const NTIDSensorInitOptions &options,
@@ -389,6 +409,10 @@ bool NTIDValidity00abSensor::open(const NTIDSensorInitOptions &options,
     std::string configPath;
     allowWindowsHelloMatch_ = false;
     autoPruneStaleDb_ = true;
+    gallerySyncValid_ = false;
+    cleanSlateVerified_ = false;
+    lastSyncedGallerySize_ = 0;
+    cachedTlsFlash_.clear();
     staleDbCount_.store(0);
     if (!loadDmiConfig(options, hwProduct_, hwSerial_, configPath, &allowWindowsHelloMatch_, &autoPruneStaleDb_)) {
         if (errorOut) {
@@ -399,6 +423,15 @@ bool NTIDValidity00abSensor::open(const NTIDSensorInitOptions &options,
                         "or pass --opt hw_product=... --opt hw_serial=...";
         }
         return false;
+    }
+
+    struct stat st {};
+    if (stat(configPath.c_str(), &st) == 0) {
+        if (st.st_uid != 0 || (st.st_mode & 0077) != 0) {
+            log("validity00ab: WARNING " + configPath +
+                " has loose permissions/ownership (recommend: sudo chown root:wheel " + configPath +
+                " && sudo chmod 600 " + configPath + ")");
+        }
     }
 
     calibFilePath_ = options.driverOption("calib_path");
@@ -429,6 +462,12 @@ void NTIDValidity00abSensor::close() {
         workerThread_.join();
     }
     closeHardwareSession(true);
+    {
+        std::lock_guard<std::mutex> lock(hwMutex_);
+        cachedTlsFlash_.clear();
+        cleanSlateVerified_ = false;
+        lastSyncedGallerySize_ = 0;
+    }
     opened_.store(false);
 }
 
@@ -538,6 +577,7 @@ void NTIDValidity00abSensor::onIdentityRemoved(uint32_t uid,
 
     cancelOperation(0);
     std::lock_guard<std::mutex> lock(hwMutex_);
+    gallerySyncValid_ = false;
     if (!proto_ || !usb_.isOpen())
         return;
     std::string err;
@@ -550,6 +590,7 @@ void NTIDValidity00abSensor::onIdentityRemoved(uint32_t uid,
 void NTIDValidity00abSensor::onAllIdentitiesCleared() {
     cancelOperation(0);
     std::lock_guard<std::mutex> lock(hwMutex_);
+    gallerySyncValid_ = false;
     if (!proto_ || !usb_.isOpen())
         return;
 
@@ -598,17 +639,22 @@ void NTIDValidity00abSensor::handleWake() {
 
     log("validity00ab: waking sensor after sleep");
     sleeping_.store(true);
-    // Brief initial settle before polling for the internal USB port to finish re-enumeration.
-    usleep(250000U);
+    // Brief initial settle, then progressive backoff while waiting for internal USB re-enumeration.
+    usleep(50000U);
+    static constexpr uint32_t kWakeRetryDelaysUs[] = {
+        50000U, 100000U, 100000U, 150000U, 150000U, 200000U, 200000U,
+        250000U, 250000U, 300000U, 300000U, 300000U, 300000U, 300000U
+    };
+    constexpr int kMaxWakeAttempts = static_cast<int>(sizeof(kWakeRetryDelaysUs) / sizeof(kWakeRetryDelaysUs[0]));
     std::string err;
     bool ok = false;
-    for (int attempt = 0; attempt < 12 && !stopWorker_.load(); attempt++) {
+    for (int attempt = 0; attempt < kMaxWakeAttempts && !stopWorker_.load(); attempt++) {
         if (openHardwareSession(&err)) {
             ok = true;
             break;
         }
-        if (attempt + 1 < 12 && !stopWorker_.load())
-            usleep(300000U);
+        if (attempt + 1 < kMaxWakeAttempts && !stopWorker_.load())
+            usleep(kWakeRetryDelaysUs[attempt]);
     }
     if (!ok)
         log("validity00ab: wake re-init failed after retries: " + err);
@@ -726,7 +772,8 @@ void NTIDValidity00abSensor::runEnrollLoop(uint64_t opId, uint32_t uid) {
             if (callbacks_.onCaptureFeedback)
                 callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
             (void)proto_->enrollmentUpdateEnd(nullptr);
-            usleep(150000U);
+            if (!waitInterruptibleMs(150U))
+                break;
             continue;
         }
 
@@ -740,7 +787,8 @@ void NTIDValidity00abSensor::runEnrollLoop(uint64_t opId, uint32_t uid) {
             log("validity00ab: enrollmentUpdateStart failed: " + stepErr);
             if (callbacks_.onCaptureFeedback)
                 callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
-            usleep(150000U);
+            if (!waitInterruptibleMs(150U))
+                break;
             continue;
         }
 
@@ -756,7 +804,8 @@ void NTIDValidity00abSensor::runEnrollLoop(uint64_t opId, uint32_t uid) {
             log("validity00ab: appendNewImage failed: " + step.error);
             if (callbacks_.onCaptureFeedback)
                 callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
-            usleep(150000U);
+            if (!waitInterruptibleMs(150U))
+                break;
             continue;
         }
 
@@ -779,15 +828,18 @@ void NTIDValidity00abSensor::runEnrollLoop(uint64_t opId, uint32_t uid) {
         (void)proto_->enrollmentUpdateEnd(nullptr); // required twice by Validity firmware
         uint16_t userDbId = 0, fingerDbId = 0;
         if (proto_->commitEnrolledFinger(macId, subtype, templateData, finalTid, userDbId, fingerDbId, &err)) {
+            gallerySyncValid_ = false;
             TemplateMeta meta {};
             meta.userDbId = userDbId;
             meta.fingerDbId = fingerDbId;
             meta.subtype = subtype;
             meta.uid = uid;
             std::vector<uint8_t> blob = encodeTemplateBlob(meta);
-            log("validity00ab: enrolled on-chip finger (user=" + std::to_string(userDbId) +
-                ", finger=" + std::to_string(fingerDbId) + ", subtype=0x" +
-                std::to_string(subtype) + ")");
+            char enrollMsg[128];
+            snprintf(enrollMsg, sizeof(enrollMsg),
+                     "validity00ab: enrolled on-chip finger (user=%u, finger=%u, subtype=0x%02x)",
+                     userDbId, fingerDbId, subtype);
+            log(enrollMsg);
             if (callbacks_.onEnrollCompleted)
                 callbacks_.onEnrollCompleted(opId, blob);
         } else {
@@ -858,12 +910,15 @@ void NTIDValidity00abSensor::checkGallerySyncLocked(std::vector<NTIDIdentityBlob
 
     if (missingIdx1.empty()) {
         staleDbCount_.store(0);
+        gallerySyncValid_ = true;
+        lastSyncedGallerySize_ = gallery.size();
         return;
     }
 
     // Strict 2-pass confirmation before pruning any stale identity.
     if (autoPruneStaleDb_ && callbacks_.onStaleIdentity) {
-        usleep(150000U);
+        if (!waitInterruptibleMs(150U))
+            return;
         uint16_t stgId2 = 0;
         std::set<std::pair<uint16_t, uint16_t>> liveSlots2;
         bool missingStg2 = false;
@@ -892,6 +947,8 @@ void NTIDValidity00abSensor::checkGallerySyncLocked(std::vector<NTIDIdentityBlob
                     " stale macOS finger(s) confirmed missing from on-chip DB across 2 strict passes");
                 gallery = std::move(remaining);
                 staleDbCount_.store(0);
+                gallerySyncValid_ = true;
+                lastSyncedGallerySize_ = gallery.size();
                 return;
             }
         }
@@ -918,7 +975,9 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
     }
 
     std::vector<NTIDIdentityBlob> activeGallery = gallery;
-    checkGallerySyncLocked(activeGallery);
+    if (!gallerySyncValid_ || storageDbId_ == 0 || activeGallery.size() != lastSyncedGallerySize_) {
+        checkGallerySyncLocked(activeGallery);
+    }
     if (activeGallery.empty()) {
         std::lock_guard<std::mutex> lk(opMutex_);
         if (activeOpId_ == opId)
@@ -965,6 +1024,7 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
             " user=" + uidsStr + ")");
     }
 
+    int consecutiveErrors = 0;
     while (!cancelRequested_.load() && !stopWorker_.load()) {
         (void)proto_->glowStartScan(nullptr);
 
@@ -978,6 +1038,7 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
             break;
         }
         if (cap.noFinger) {
+            consecutiveErrors = 0;
             (void)proto_->glowEndScan(nullptr);
             continue;
         }
@@ -989,7 +1050,21 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
                 callbacks_.onFingerUp();
             if (callbacks_.onCaptureFeedback)
                 callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
-            usleep(150000U);
+            consecutiveErrors++;
+            if (consecutiveErrors >= 2 && cap.scanError == 0) {
+                std::string reopenErr;
+                log("validity00ab: consecutive capture I/O errors (" + std::to_string(consecutiveErrors) +
+                    "), re-opening hardware session");
+                if (openHardwareSessionLocked(&reopenErr)) {
+                    consecutiveErrors = 0;
+                } else {
+                    log("validity00ab: self-heal reopen failed: " + reopenErr);
+                    if (consecutiveErrors >= 4)
+                        break;
+                }
+            }
+            if (!waitInterruptibleMs(150U))
+                break;
             continue;
         }
 
@@ -1012,6 +1087,7 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
             break;
 
         if (m.matched) {
+            consecutiveErrors = 0;
             const NTIDIdentityBlob *matchedEntry = nullptr;
             for (const auto &entry : activeGallery) {
                 TemplateMeta meta {};
@@ -1063,26 +1139,44 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
                         opMode_ = OpMode::Idle;
                     break;
                 }
-                usleep(300000U);
+                if (!waitInterruptibleMs(300U))
+                    break;
                 continue;
             }
 
             if (callbacks_.onNoMatch)
                 callbacks_.onNoMatch(opId);
-            usleep(250000U);
+            if (!waitInterruptibleMs(250U))
+                break;
             continue;
         }
 
         if (m.noMatch) {
+            consecutiveErrors = 0;
             log("validity00ab: match returned no-match");
             if (callbacks_.onNoMatch)
                 callbacks_.onNoMatch(opId);
-            usleep(250000U);
+            if (!waitInterruptibleMs(250U))
+                break;
             continue;
         }
 
         log("validity00ab: match error: " + m.error);
-        usleep(250000U);
+        consecutiveErrors++;
+        if (consecutiveErrors >= 2) {
+            std::string reopenErr;
+            log("validity00ab: consecutive match/TLS errors (" + std::to_string(consecutiveErrors) +
+                "), re-opening hardware session");
+            if (openHardwareSessionLocked(&reopenErr)) {
+                consecutiveErrors = 0;
+            } else {
+                log("validity00ab: self-heal reopen failed: " + reopenErr);
+                if (consecutiveErrors >= 4)
+                    break;
+            }
+        }
+        if (!waitInterruptibleMs(250U))
+            break;
     }
 }
 
@@ -1106,7 +1200,8 @@ void NTIDValidity00abSensor::runPresenceLoop(uint64_t opId) {
             continue;
         if (callbacks_.onFingerUp)
             callbacks_.onFingerUp();
-        usleep(200000U);
+        if (!waitInterruptibleMs(200U))
+            break;
     }
 }
 
@@ -1195,6 +1290,7 @@ bool NTIDValidity00abSensor::handleControlCommand(const std::string &cmd,
             replyOut = "error: delRecord(" + std::to_string(dbid) + ") failed: " + err + "\n";
             return true;
         }
+        gallerySyncValid_ = false;
         log("validity00ab: manually deleted on-chip record " + std::to_string(dbid));
         replyOut = "ok: deleted on-chip record " + std::to_string(dbid) + "\n";
         return true;
@@ -1237,6 +1333,7 @@ bool NTIDValidity00abSensor::handleControlCommand(const std::string &cmd,
             if (proto_->delRecord(userDbId, nullptr))
                 deletedUsers++;
         }
+        gallerySyncValid_ = false;
         staleDbCount_.store(0);
         log("validity00ab: db-reset removed " + std::to_string(deletedUsers) + " user(s) and " +
             std::to_string(deletedFingers) + " finger(s) from StgWindsor (TLS pairing preserved)");
@@ -1285,6 +1382,9 @@ bool NTIDValidity00abSensor::handleControlCommand(const std::string &cmd,
         usb_.close();
         proto_.reset();
         tls_.reset();
+        cachedTlsFlash_.clear();
+        cleanSlateVerified_ = false;
+        gallerySyncValid_ = false;
         staleDbCount_.store(0);
         replyOut = "ok: sensor factory-reset complete and rebooted into blank state. "
                    "Run 'sudo /usr/local/libexec/ntidd --sensor validity00ab --tool factory-pair confirm' "
@@ -1327,6 +1427,9 @@ bool NTIDValidity00abSensor::handleControlCommand(const std::string &cmd,
                 usb_.close();
                 proto_.reset();
                 tls_.reset();
+                cachedTlsFlash_.clear();
+                cleanSlateVerified_ = false;
+                gallerySyncValid_ = false;
                 usleep(1500000U);
                 uint16_t vid = 0, pid = 0;
                 if (!openValidityUsbWithRetry(usb_, vid, pid, 16, 500000U, &err)) {
@@ -1347,6 +1450,9 @@ bool NTIDValidity00abSensor::handleControlCommand(const std::string &cmd,
             usb_.close();
             proto_.reset();
             tls_.reset();
+            cachedTlsFlash_.clear();
+            cleanSlateVerified_ = false;
+            gallerySyncValid_ = false;
             staleDbCount_.store(0);
             if (!calibFilePath_.empty())
                 (void)unlink(calibFilePath_.c_str());
