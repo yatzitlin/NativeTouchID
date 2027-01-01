@@ -309,6 +309,11 @@ bool NTIDValidity00abSensor::openHardwareSessionLocked(std::string *errorOut) {
     // Reset device first to recover from any wedged state after reboot/sleep (0xd51 quirk).
     // If sendInit hits a wedged bulk pipe (0xe0004051 timeout / 0xe000404f stall — e.g. after
     // an aborted sleep where USB power was never cut), force a real USBDeviceReEnumerate once.
+    struct ClearSelfReEnumGuard {
+        std::atomic<bool> &flag;
+        ~ClearSelfReEnumGuard() { flag.store(false); }
+    } reEnumGuard {selfReEnumerating_};
+
     for (int usbPass = 0; usbPass < 2; ++usbPass) {
         std::string openErr;
         if (!usb_.openWithEndpoints(vid,
@@ -336,6 +341,7 @@ bool NTIDValidity00abSensor::openHardwareSessionLocked(std::string *errorOut) {
                                    initErr.find("0xe000404f") != std::string::npos);
         if (usbPass == 0 && isWedgedPipe) {
             log("validity00ab: USB bulk pipe wedged (" + initErr + "), forcing USBDeviceReEnumerate");
+            selfReEnumerating_.store(true);
             (void)usb_.reEnumerateDevice(nullptr);
             usb_.close();
             proto_.reset();
@@ -637,6 +643,10 @@ void NTIDValidity00abSensor::onAllIdentitiesCleared() {
 }
 
 void NTIDValidity00abSensor::prepareForSleep() {
+    if (selfReEnumerating_.load()) {
+        log("validity00ab: ignoring detach/sleep callback during self USB re-enumeration");
+        return;
+    }
     log("validity00ab: preparing for sleep");
     // Preserve active opMode_/activeOpId_ so an already-armed lock-screen match
     // resumes automatically once handleWake() re-opens the USB + TLS session.
@@ -770,10 +780,13 @@ void NTIDValidity00abSensor::runEnrollLoop(uint64_t opId, uint32_t uid) {
     std::vector<uint8_t> finalTid;
     bool completed = false;
 
+    int consecutiveScanErrors = 0;
     while (!cancelRequested_.load() && !stopWorker_.load()) {
         (void)proto_->glowStartScan(nullptr);
 
-        auto cap = proto_->capture(validity00ab::CaptureMode::Enroll, [this]() {
+        bool fingerDownSent = false;
+        auto cap = proto_->capture(validity00ab::CaptureMode::Enroll, [this, &fingerDownSent]() {
+            fingerDownSent = true;
             if (callbacks_.onFingerDown)
                 callbacks_.onFingerDown();
         });
@@ -784,21 +797,39 @@ void NTIDValidity00abSensor::runEnrollLoop(uint64_t opId, uint32_t uid) {
             break;
         }
         if (cap.noFinger) {
+            consecutiveScanErrors = 0;
             (void)proto_->glowEndScan(nullptr);
             continue;
         }
         if (!cap.ok) {
             (void)proto_->glowEndScan(nullptr);
-            if (callbacks_.onFingerUp)
+            if (cap.scanError != 0) {
+                consecutiveScanErrors++;
+                if (consecutiveScanErrors <= 3 || (consecutiveScanErrors % 10) == 0) {
+                    log("validity00ab: enroll capture scan error (#" + std::to_string(consecutiveScanErrors) +
+                        "): " + cap.error);
+                }
+                if (fingerDownSent) {
+                    if (callbacks_.onFingerUp)
+                        callbacks_.onFingerUp();
+                    if (consecutiveScanErrors == 1 && callbacks_.onCaptureFeedback)
+                        callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
+                }
+                uint32_t backoffMs = (consecutiveScanErrors == 1) ? 200U :
+                                     (consecutiveScanErrors == 2) ? 500U : 1000U;
+                if (!waitInterruptibleMs(backoffMs))
+                    break;
+                continue;
+            }
+            consecutiveScanErrors = 0;
+            if (fingerDownSent && callbacks_.onFingerUp)
                 callbacks_.onFingerUp();
-            if (callbacks_.onCaptureFeedback)
-                callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
-            (void)proto_->enrollmentUpdateEnd(nullptr);
             if (!waitInterruptibleMs(150U))
                 break;
             continue;
         }
 
+        consecutiveScanErrors = 0;
         if (callbacks_.onFingerUp)
             callbacks_.onFingerUp();
 
@@ -1236,7 +1267,9 @@ void NTIDValidity00abSensor::runPresenceLoop(uint64_t opId) {
 
     while (!cancelRequested_.load() && !stopWorker_.load()) {
         (void)proto_->glowStartScan(nullptr);
-        auto cap = proto_->capture(validity00ab::CaptureMode::Identify, [this]() {
+        bool fingerDownSent = false;
+        auto cap = proto_->capture(validity00ab::CaptureMode::Identify, [this, &fingerDownSent]() {
+            fingerDownSent = true;
             if (callbacks_.onFingerDown)
                 callbacks_.onFingerDown();
         });
@@ -1246,6 +1279,13 @@ void NTIDValidity00abSensor::runPresenceLoop(uint64_t opId) {
             break;
         if (cap.noFinger)
             continue;
+        if (!cap.ok) {
+            if (fingerDownSent && callbacks_.onFingerUp)
+                callbacks_.onFingerUp();
+            if (!waitInterruptibleMs(cap.scanError != 0 ? 500U : 200U))
+                break;
+            continue;
+        }
         if (callbacks_.onFingerUp)
             callbacks_.onFingerUp();
         if (!waitInterruptibleMs(200U))

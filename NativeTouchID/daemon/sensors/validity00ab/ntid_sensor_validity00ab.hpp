@@ -133,6 +133,7 @@ private:
     std::unique_ptr<validity00ab::ValidityProto> proto_;
     std::atomic<bool> opened_ {false};
     std::atomic<bool> sleeping_ {false};
+    std::atomic<bool> selfReEnumerating_ {false};
 
     std::mutex opMutex_;
     std::condition_variable opCv_;
