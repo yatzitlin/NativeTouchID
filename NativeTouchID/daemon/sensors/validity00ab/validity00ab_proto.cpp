@@ -1342,6 +1342,7 @@ CaptureResult ValidityProto::capture(CaptureMode mode, FingerEventFn onFingerDow
 
     // 2. Wait for finger detected (b[0] == 2) or direct capture event (b[0] == 3 on 0xd51/0x969)
     std::vector<uint8_t> savedPkt;
+    bool fingerDownFired = false;
     while (true) {
         if (!waitInterrupt(pkt, 0, res.cancelled, &res.error)) {
             stopCapture();
@@ -1350,13 +1351,16 @@ CaptureResult ValidityProto::capture(CaptureMode mode, FingerEventFn onFingerDow
         if (pkt.empty())
             continue;
         if (pkt[0] == 0x02U) {
-            if (onFingerDown)
+            if (onFingerDown) {
                 onFingerDown();
+                fingerDownFired = true;
+            }
             break;
         }
         if (pkt[0] == 0x03U && (devInfo_.realType == 0x0D51U || devInfo_.realType == 0x0969U || devInfo_.realType == 0x0070U)) {
-            if (onFingerDown)
-                onFingerDown();
+            // Defer onFingerDown until getPrgStatus2 confirms scanError == 0:
+            // 0xd51/0x0070 sensors can emit ghost 0x03 interrupts with non-zero scanError
+            // on baseline drift / ambient noise; firing FingerDown eagerly wakes the display.
             savedPkt = pkt;
             break;
         }
@@ -1428,6 +1432,9 @@ CaptureResult ValidityProto::capture(CaptureMode mode, FingerEventFn onFingerDow
         res.error = buf;
         return res;
     }
+
+    if (!fingerDownFired && onFingerDown)
+        onFingerDown();
 
     res.ok = true;
     return res;

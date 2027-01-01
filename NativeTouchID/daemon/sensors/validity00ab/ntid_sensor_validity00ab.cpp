@@ -1025,10 +1025,13 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
     }
 
     int consecutiveErrors = 0;
+    int consecutiveScanErrors = 0;
     while (!cancelRequested_.load() && !stopWorker_.load()) {
         (void)proto_->glowStartScan(nullptr);
 
-        auto cap = proto_->capture(validity00ab::CaptureMode::Identify, [this]() {
+        bool fingerDownSent = false;
+        auto cap = proto_->capture(validity00ab::CaptureMode::Identify, [this, &fingerDownSent]() {
+            fingerDownSent = true;
             if (callbacks_.onFingerDown)
                 callbacks_.onFingerDown();
         });
@@ -1039,6 +1042,7 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
         }
         if (cap.noFinger) {
             consecutiveErrors = 0;
+            consecutiveScanErrors = 0;
             (void)proto_->glowEndScan(nullptr);
             continue;
         }
@@ -1046,12 +1050,33 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
             (void)proto_->glowEndScan(nullptr);
             if (sleeping_.load() || cancelRequested_.load() || stopWorker_.load())
                 break;
-            if (callbacks_.onFingerUp)
+            if (cap.scanError != 0) {
+                consecutiveScanErrors++;
+                if (consecutiveScanErrors <= 3 || (consecutiveScanErrors % 10) == 0) {
+                    log("validity00ab: capture scan error (#" + std::to_string(consecutiveScanErrors) +
+                        "): " + cap.error);
+                }
+                // Only emit FingerUp/PoorQuality if FingerDown was actually sent (0x02) and only
+                // on the first error; ghost 0x03 events with non-zero scanError on 0xd51/0x0070
+                // must stay silent so they cannot spam BiometricKit or wake the display.
+                if (fingerDownSent) {
+                    if (callbacks_.onFingerUp)
+                        callbacks_.onFingerUp();
+                    if (consecutiveScanErrors == 1 && callbacks_.onCaptureFeedback)
+                        callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
+                }
+                uint32_t backoffMs = (consecutiveScanErrors == 1) ? 200U :
+                                     (consecutiveScanErrors == 2) ? 500U : 1000U;
+                if (!waitInterruptibleMs(backoffMs))
+                    break;
+                continue;
+            }
+            consecutiveScanErrors = 0;
+            log("validity00ab: capture I/O error: " + cap.error);
+            if (fingerDownSent && callbacks_.onFingerUp)
                 callbacks_.onFingerUp();
-            if (callbacks_.onCaptureFeedback)
-                callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
             consecutiveErrors++;
-            if (consecutiveErrors >= 2 && cap.scanError == 0) {
+            if (consecutiveErrors >= 2) {
                 std::string reopenErr;
                 log("validity00ab: consecutive capture I/O errors (" + std::to_string(consecutiveErrors) +
                     "), re-opening hardware session");
@@ -1068,6 +1093,7 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
             continue;
         }
 
+        consecutiveScanErrors = 0;
         if (callbacks_.onFingerUp)
             callbacks_.onFingerUp();
 
