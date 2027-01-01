@@ -426,6 +426,44 @@ bool NTIDValidity00abSensor::waitInterruptibleMs(uint32_t ms) {
     });
 }
 
+bool NTIDValidity00abSensor::handleCaptureScanError(uint64_t opId,
+                                                    const char *context,
+                                                    const std::string &err,
+                                                    bool fingerDownSent,
+                                                    int &consecutiveScanErrors) {
+    consecutiveScanErrors++;
+    if (consecutiveScanErrors <= 3 || (consecutiveScanErrors % 10) == 0) {
+        log(std::string("validity00ab: ") + context + " scan error (#" + std::to_string(consecutiveScanErrors) +
+            "): " + err);
+    }
+    // Only emit FingerUp/PoorQuality when FingerDown was genuinely sent (0x02) and only
+    // on the first error; ghost 0x03 events with non-zero scanError on 0xd51/0x0070
+    // must stay silent so they cannot spam BiometricKit or wake the display.
+    if (fingerDownSent) {
+        if (callbacks_.onFingerUp)
+            callbacks_.onFingerUp();
+        if (consecutiveScanErrors == 1 && callbacks_.onCaptureFeedback)
+            callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
+    }
+    const uint32_t backoffMs = (consecutiveScanErrors == 1) ? 200U : (consecutiveScanErrors == 2) ? 500U : 1000U;
+    return waitInterruptibleMs(backoffMs);
+}
+
+bool NTIDValidity00abSensor::trySelfHealReopenLocked(const char *context, int &consecutiveErrors) {
+    consecutiveErrors++;
+    if (consecutiveErrors < 2)
+        return true;
+    std::string reopenErr;
+    log(std::string("validity00ab: consecutive ") + context + " errors (" + std::to_string(consecutiveErrors) +
+        "), re-opening hardware session");
+    if (openHardwareSessionLocked(&reopenErr)) {
+        consecutiveErrors = 0;
+        return true;
+    }
+    log("validity00ab: self-heal reopen failed: " + reopenErr);
+    return consecutiveErrors < 4;
+}
+
 bool NTIDValidity00abSensor::open(const NTIDSensorInitOptions &options,
                                   const NTIDSensorCallbacks &callbacks,
                                   std::string *errorOut) {
@@ -661,6 +699,13 @@ void NTIDValidity00abSensor::prepareForSleep() {
 }
 
 void NTIDValidity00abSensor::handleWake() {
+    if (wakeInProgress_.exchange(true))
+        return;
+    struct ClearWakeGuard {
+        std::atomic<bool> &flag;
+        ~ClearWakeGuard() { flag.store(false); }
+    } wakeGuard {wakeInProgress_};
+
     {
         std::lock_guard<std::mutex> lock(hwMutex_);
         if (!sleeping_.load() && proto_ && usb_.isOpen()) {
@@ -804,20 +849,7 @@ void NTIDValidity00abSensor::runEnrollLoop(uint64_t opId, uint32_t uid) {
         if (!cap.ok) {
             (void)proto_->glowEndScan(nullptr);
             if (cap.scanError != 0) {
-                consecutiveScanErrors++;
-                if (consecutiveScanErrors <= 3 || (consecutiveScanErrors % 10) == 0) {
-                    log("validity00ab: enroll capture scan error (#" + std::to_string(consecutiveScanErrors) +
-                        "): " + cap.error);
-                }
-                if (fingerDownSent) {
-                    if (callbacks_.onFingerUp)
-                        callbacks_.onFingerUp();
-                    if (consecutiveScanErrors == 1 && callbacks_.onCaptureFeedback)
-                        callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
-                }
-                uint32_t backoffMs = (consecutiveScanErrors == 1) ? 200U :
-                                     (consecutiveScanErrors == 2) ? 500U : 1000U;
-                if (!waitInterruptibleMs(backoffMs))
+                if (!handleCaptureScanError(opId, "enroll capture", cap.error, fingerDownSent, consecutiveScanErrors))
                     break;
                 continue;
             }
@@ -1104,23 +1136,7 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
             if (sleeping_.load() || cancelRequested_.load() || stopWorker_.load())
                 break;
             if (cap.scanError != 0) {
-                consecutiveScanErrors++;
-                if (consecutiveScanErrors <= 3 || (consecutiveScanErrors % 10) == 0) {
-                    log("validity00ab: capture scan error (#" + std::to_string(consecutiveScanErrors) +
-                        "): " + cap.error);
-                }
-                // Only emit FingerUp/PoorQuality if FingerDown was actually sent (0x02) and only
-                // on the first error; ghost 0x03 events with non-zero scanError on 0xd51/0x0070
-                // must stay silent so they cannot spam BiometricKit or wake the display.
-                if (fingerDownSent) {
-                    if (callbacks_.onFingerUp)
-                        callbacks_.onFingerUp();
-                    if (consecutiveScanErrors == 1 && callbacks_.onCaptureFeedback)
-                        callbacks_.onCaptureFeedback(opId, NTIDCaptureFeedback::PoorQuality);
-                }
-                uint32_t backoffMs = (consecutiveScanErrors == 1) ? 200U :
-                                     (consecutiveScanErrors == 2) ? 500U : 1000U;
-                if (!waitInterruptibleMs(backoffMs))
+                if (!handleCaptureScanError(opId, "capture", cap.error, fingerDownSent, consecutiveScanErrors))
                     break;
                 continue;
             }
@@ -1128,19 +1144,8 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
             log("validity00ab: capture I/O error: " + cap.error);
             if (fingerDownSent && callbacks_.onFingerUp)
                 callbacks_.onFingerUp();
-            consecutiveErrors++;
-            if (consecutiveErrors >= 2) {
-                std::string reopenErr;
-                log("validity00ab: consecutive capture I/O errors (" + std::to_string(consecutiveErrors) +
-                    "), re-opening hardware session");
-                if (openHardwareSessionLocked(&reopenErr)) {
-                    consecutiveErrors = 0;
-                } else {
-                    log("validity00ab: self-heal reopen failed: " + reopenErr);
-                    if (consecutiveErrors >= 4)
-                        break;
-                }
-            }
+            if (!trySelfHealReopenLocked("capture I/O", consecutiveErrors))
+                break;
             if (!waitInterruptibleMs(150U))
                 break;
             continue;
@@ -1241,19 +1246,8 @@ void NTIDValidity00abSensor::runMatchLoop(uint64_t opId,
         }
 
         log("validity00ab: match error: " + m.error);
-        consecutiveErrors++;
-        if (consecutiveErrors >= 2) {
-            std::string reopenErr;
-            log("validity00ab: consecutive match/TLS errors (" + std::to_string(consecutiveErrors) +
-                "), re-opening hardware session");
-            if (openHardwareSessionLocked(&reopenErr)) {
-                consecutiveErrors = 0;
-            } else {
-                log("validity00ab: self-heal reopen failed: " + reopenErr);
-                if (consecutiveErrors >= 4)
-                    break;
-            }
-        }
+        if (!trySelfHealReopenLocked("match/TLS", consecutiveErrors))
+            break;
         if (!waitInterruptibleMs(250U))
             break;
     }

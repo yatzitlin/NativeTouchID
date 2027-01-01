@@ -106,6 +106,7 @@ private:
                       uint32_t timeoutMs,
                       bool *timedOut,
                       std::string *errorOut);
+    void closeInterface();
 
     IOUSBDeviceInterface300 **dev_ {nullptr};
     IOUSBInterfaceInterface300 **iface_ {nullptr};

@@ -89,6 +89,12 @@ private:
     bool ensureHardwareSessionLocked(int maxAttempts, uint32_t delayUs, std::string *errorOut);
     void closeHardwareSession(bool sendReboot);
     bool waitInterruptibleMs(uint32_t ms);
+    bool handleCaptureScanError(uint64_t opId,
+                                const char *context,
+                                const std::string &err,
+                                bool fingerDownSent,
+                                int &consecutiveScanErrors);
+    bool trySelfHealReopenLocked(const char *context, int &consecutiveErrors);
     void workerMain();
     void runEnrollLoop(uint64_t opId, uint32_t uid);
     void runMatchLoop(uint64_t opId, const std::vector<NTIDIdentityBlob> &gallery, bool extendEnroll);
@@ -134,6 +140,7 @@ private:
     std::atomic<bool> opened_ {false};
     std::atomic<bool> sleeping_ {false};
     std::atomic<bool> selfReEnumerating_ {false};
+    std::atomic<bool> wakeInProgress_ {false};
 
     std::mutex opMutex_;
     std::condition_variable opCv_;

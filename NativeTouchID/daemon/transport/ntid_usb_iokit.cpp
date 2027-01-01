@@ -312,34 +312,7 @@ bool NTIDUSBDevice::resetDevice(std::string *errorOut) {
     return true;
 }
 
-bool NTIDUSBDevice::reEnumerateDevice(std::string *errorOut) {
-    if (!dev_) {
-        if (errorOut)
-            *errorOut = "USB device is not open";
-        return false;
-    }
-    // Release the interface first so IOUSBHostFamily can tear down and re-create
-    // the device cleanly (as if physically unplugged and replugged).
-    if (iface_) {
-        abortTransfers();
-        (*iface_)->USBInterfaceClose(iface_);
-        (*iface_)->Release(iface_);
-        iface_ = nullptr;
-    }
-    outPipeRef_ = 0;
-    inPipeRef_ = 0;
-    inAltPipeRef_ = 0;
-    intInPipeRef_ = 0;
-
-    IOReturn kr = (*dev_)->USBDeviceReEnumerate(dev_, 0);
-    if (kr != kIOReturnSuccess) {
-        setError(errorOut, "USBDeviceReEnumerate failed (0x%x)", kr);
-        return false;
-    }
-    return true;
-}
-
-void NTIDUSBDevice::close() {
+void NTIDUSBDevice::closeInterface() {
     if (asyncSource_) {
         CFRelease(asyncSource_);
         asyncSource_ = nullptr;
@@ -350,15 +323,37 @@ void NTIDUSBDevice::close() {
         (*iface_)->Release(iface_);
         iface_ = nullptr;
     }
+    outPipeRef_ = 0;
+    inPipeRef_ = 0;
+    inAltPipeRef_ = 0;
+    intInPipeRef_ = 0;
+}
+
+bool NTIDUSBDevice::reEnumerateDevice(std::string *errorOut) {
+    if (!dev_) {
+        if (errorOut)
+            *errorOut = "USB device is not open";
+        return false;
+    }
+    // Release the interface first so IOUSBHostFamily can tear down and re-create
+    // the device cleanly (as if physically unplugged and replugged).
+    closeInterface();
+
+    IOReturn kr = (*dev_)->USBDeviceReEnumerate(dev_, 0);
+    if (kr != kIOReturnSuccess) {
+        setError(errorOut, "USBDeviceReEnumerate failed (0x%x)", kr);
+        return false;
+    }
+    return true;
+}
+
+void NTIDUSBDevice::close() {
+    closeInterface();
     if (dev_) {
         (*dev_)->USBDeviceClose(dev_);
         (*dev_)->Release(dev_);
         dev_ = nullptr;
     }
-    outPipeRef_ = 0;
-    inPipeRef_ = 0;
-    inAltPipeRef_ = 0;
-    intInPipeRef_ = 0;
     vendorID_ = 0;
     productID_ = 0;
     locationID_ = 0;
