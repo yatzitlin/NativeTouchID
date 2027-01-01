@@ -175,6 +175,9 @@ bool NTIDUSBDevice::openWithEndpoints(uint16_t vendorID,
         }
     }
 
+    if (resetBeforeOpen)
+        (void)clearStalls();
+
     vendorID_ = vendorID;
     productID_ = productID;
     return true;
@@ -304,6 +307,33 @@ bool NTIDUSBDevice::resetDevice(std::string *errorOut) {
     IOReturn kr = (*dev_)->ResetDevice(dev_);
     if (kr != kIOReturnSuccess) {
         setError(errorOut, "ResetDevice failed (0x%x)", kr);
+        return false;
+    }
+    return true;
+}
+
+bool NTIDUSBDevice::reEnumerateDevice(std::string *errorOut) {
+    if (!dev_) {
+        if (errorOut)
+            *errorOut = "USB device is not open";
+        return false;
+    }
+    // Release the interface first so IOUSBHostFamily can tear down and re-create
+    // the device cleanly (as if physically unplugged and replugged).
+    if (iface_) {
+        abortTransfers();
+        (*iface_)->USBInterfaceClose(iface_);
+        (*iface_)->Release(iface_);
+        iface_ = nullptr;
+    }
+    outPipeRef_ = 0;
+    inPipeRef_ = 0;
+    inAltPipeRef_ = 0;
+    intInPipeRef_ = 0;
+
+    IOReturn kr = (*dev_)->USBDeviceReEnumerate(dev_, 0);
+    if (kr != kIOReturnSuccess) {
+        setError(errorOut, "USBDeviceReEnumerate failed (0x%x)", kr);
         return false;
     }
     return true;

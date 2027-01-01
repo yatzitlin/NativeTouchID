@@ -55,6 +55,7 @@ public:
     bool isOpen() const { return iface_ != nullptr; }
 
     bool resetDevice(std::string *errorOut = nullptr);
+    bool reEnumerateDevice(std::string *errorOut = nullptr);
 
     bool bulkWrite(const uint8_t *data, size_t length, uint32_t timeoutMs, std::string *errorOut = nullptr);
     bool bulkRead(uint8_t *buffer,

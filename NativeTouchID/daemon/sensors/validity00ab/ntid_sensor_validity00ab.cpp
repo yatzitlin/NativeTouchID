@@ -307,22 +307,44 @@ bool NTIDValidity00abSensor::openHardwareSessionLocked(std::string *errorOut) {
     activeProductID_ = pid;
 
     // Reset device first to recover from any wedged state after reboot/sleep (0xd51 quirk).
-    if (!usb_.openWithEndpoints(vid,
-                                pid,
-                                validity00ab::kInterfaceNumber,
-                                validity00ab::kEpBulkOut,
-                                validity00ab::kEpBulkIn,
-                                validity00ab::kEpBulkInCalib,
-                                validity00ab::kEpInterruptIn,
-                                true,
-                                errorOut)) {
-        return false;
-    }
+    // If sendInit hits a wedged bulk pipe (0xe0004051 timeout / 0xe000404f stall — e.g. after
+    // an aborted sleep where USB power was never cut), force a real USBDeviceReEnumerate once.
+    for (int usbPass = 0; usbPass < 2; ++usbPass) {
+        std::string openErr;
+        if (!usb_.openWithEndpoints(vid,
+                                    pid,
+                                    validity00ab::kInterfaceNumber,
+                                    validity00ab::kEpBulkOut,
+                                    validity00ab::kEpBulkIn,
+                                    validity00ab::kEpBulkInCalib,
+                                    validity00ab::kEpInterruptIn,
+                                    true,
+                                    &openErr)) {
+            if (errorOut)
+                *errorOut = openErr;
+            return false;
+        }
 
-    proto_ = std::make_unique<validity00ab::ValidityProto>(
-        usb_, tls_, cancelRequested_, [this](const std::string &m) { log(m); });
+        proto_ = std::make_unique<validity00ab::ValidityProto>(
+            usb_, tls_, cancelRequested_, [this](const std::string &m) { log(m); });
 
-    if (!proto_->sendInit(errorOut)) {
+        std::string initErr;
+        if (proto_->sendInit(&initErr))
+            break;
+
+        const bool isWedgedPipe = (initErr.find("0xe0004051") != std::string::npos ||
+                                   initErr.find("0xe000404f") != std::string::npos);
+        if (usbPass == 0 && isWedgedPipe) {
+            log("validity00ab: USB bulk pipe wedged (" + initErr + "), forcing USBDeviceReEnumerate");
+            (void)usb_.reEnumerateDevice(nullptr);
+            usb_.close();
+            proto_.reset();
+            usleep(800000U);
+            continue;
+        }
+
+        if (errorOut)
+            *errorOut = initErr;
         usb_.close();
         proto_.reset();
         return false;
